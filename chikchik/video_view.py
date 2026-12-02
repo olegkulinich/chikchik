@@ -164,7 +164,11 @@ class VideoView(VideoSurface):
         self.crop_enabled = False
         self.edge_crop = False
         self.crop_editable = True
-        self._crop_hover = None
+        self._crop_hover = False
+        self._crop_hover_timer = QTimer(self)
+        self._crop_hover_timer.setSingleShot(True)
+        self._crop_hover_timer.setInterval(160)
+        self._crop_hover_timer.timeout.connect(self._reveal_crop_hover)
         self.crop = QRect()
         self._draft: QRect | None = None
         self._press: QPointF | None = None
@@ -307,7 +311,7 @@ class VideoView(VideoSurface):
         painter.end()
 
     def crop_overlay_visible(self) -> bool:
-        return self.crop_enabled or self._draft is not None or self._crop_hover is not None
+        return self.crop_enabled or self._draft is not None or self._crop_hover
 
     def _paint_crop(self, painter: QPainter, shade_bounds: QRectF | None = None) -> None:
         rect = self._draft or self._crop_bounds()
@@ -327,31 +331,30 @@ class VideoView(VideoSurface):
         line = shown.adjusted(0.5, 0.5, -0.5, -0.5)
         painter.drawRect(line)
         if self.edge_crop:
-            zone = self._edges if self._gesture == "resize" else self._crop_hover
-            if zone is not None:
-                hx, hy = zone
-                x = line.left() if hx == "L" else line.right() if hx == "R" else line.center().x()
-                y = line.top() if hy == "T" else line.bottom() if hy == "B" else line.center().y()
-                # Keep the handle inside the viewport when the picture fills the window.
-                half = self.HANDLE // 2
-                x = max(half, min(self.width() - half - 1, round(x)))
-                y = max(half, min(self.height() - half - 1, round(y)))
-                painter.setBrush(QColor(theme.CROP_HANDLE))
-                painter.drawRect(QRect(x - half, y - half, self.HANDLE - 1, self.HANDLE - 1))
+            if self._crop_hover or self._gesture == "resize":
+                self._paint_handles(painter, line, side_handles=True)
         elif self.crop_enabled:
             self._paint_handles(painter, line)
 
     HANDLE = 7          # T108: corner squares, odd → centred on the 1 px line (3 px each side)
 
-    def _paint_handles(self, painter: QPainter, line: QRectF) -> None:
+    def _paint_handles(self, painter: QPainter, line: QRectF, *, side_handles=False) -> None:
         """T108: white squares with a 1 px crop-colour stroke on the 4 corners. Whole
         where the widget has room (grey surround, zoom); clipped at its edges."""
         half = self.HANDLE // 2
         stroke, fill = QColor(theme.CROP), QColor(theme.CROP_HANDLE)
         painter.setPen(Qt.PenStyle.NoPen)
-        for corner in (line.topLeft(), line.topRight(), line.bottomLeft(), line.bottomRight()):
+        points = (line.topLeft(), line.topRight(), line.bottomLeft(), line.bottomRight())
+        if side_handles:
+            x, y = line.center().x(), line.center().y()
+            points += (QPointF(x, line.top()), QPointF(x, line.bottom()),
+                       QPointF(line.left(), y), QPointF(line.right(), y))
+        for point in points:
             # the pixel the 1 px line passes through at this corner
-            cx, cy = math.floor(corner.x()), math.floor(corner.y())
+            cx, cy = math.floor(point.x()), math.floor(point.y())
+            if side_handles:
+                cx = max(half, min(self.width() - half - 1, cx))
+                cy = max(half, min(self.height() - half - 1, cy))
             outer = QRect(cx - half, cy - half, self.HANDLE, self.HANDLE)
             painter.fillRect(outer, stroke)
             painter.fillRect(outer.adjusted(1, 1, -1, -1), fill)
@@ -1035,7 +1038,7 @@ class VideoView(VideoSurface):
     # Ctrl+press anywhere moves the rect, any other press draws a new one.
     def set_crop_enabled(self, enabled: bool) -> None:
         self.crop_enabled = enabled
-        self._crop_hover = None
+        self._clear_crop_hover()
         self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
         self.update()
 
@@ -1107,16 +1110,25 @@ class VideoView(VideoSurface):
             shape = self.cursor_at(pos, modifiers)
             if self.cursor().shape() != shape:
                 self.setCursor(shape)
-            if self.edge_crop:
-                zone = self._zone_at(pos) if shape in self._ZONE_CURSORS.values() else None
-                if zone != self._crop_hover:
-                    self._crop_hover = zone
-                    self.update()
+            if self.edge_crop and shape in self._ZONE_CURSORS.values():
+                if not self._crop_hover and not self._crop_hover_timer.isActive():
+                    self._crop_hover_timer.start()
+            else:
+                self._clear_crop_hover()
+
+    def _reveal_crop_hover(self) -> None:
+        if self.has_video and self.crop_editable and self._press is None and self._pan is None:
+            self._crop_hover = True
+            self.update()
+
+    def _clear_crop_hover(self) -> None:
+        self._crop_hover_timer.stop()
+        if self._crop_hover:
+            self._crop_hover = False
+            self.update()
 
     def leaveEvent(self, event) -> None:
-        if self._crop_hover is not None:
-            self._crop_hover = None
-            self.update()
+        self._clear_crop_hover()
         super().leaveEvent(event)
 
     # A press anywhere — in the black bars or (forwarded by the window) in the
@@ -1125,6 +1137,7 @@ class VideoView(VideoSurface):
     def press_at(self, pos: QPointF, event=None) -> None:
         if not self.has_video:
             return
+        self._clear_crop_hover()
         self._last_press_scrubbed = False
         modifiers = event.modifiers() if event is not None else Qt.KeyboardModifier.NoModifier
         self._press = QPointF(pos)
@@ -1299,6 +1312,7 @@ class VideoView(VideoSurface):
         if event.button() == Qt.MouseButton.LeftButton:
             self.press_at(event.position(), event)
         elif event.button() == Qt.MouseButton.MiddleButton and self.has_video:
+            self._clear_crop_hover()
             self._pan = event.position()                 # T20: pan as on the timeline
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 

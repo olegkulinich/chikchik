@@ -66,6 +66,28 @@ def key_tip(text: str, key: str, note: str = "") -> str:
 _VK_OEM = {0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
            0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'"}
 
+# Carbon virtual key codes for the printable keys on a US ANSI keyboard.
+_MAC_ANSI_KEYS = {
+    0x00: "A", 0x01: "S", 0x02: "D", 0x03: "F", 0x04: "H", 0x05: "G",
+    0x06: "Z", 0x07: "X", 0x08: "C", 0x09: "V", 0x0B: "B", 0x0C: "Q",
+    0x0D: "W", 0x0E: "E", 0x0F: "R", 0x10: "Y", 0x11: "T", 0x12: "1",
+    0x13: "2", 0x14: "3", 0x15: "4", 0x16: "6", 0x17: "5", 0x18: "=",
+    0x19: "9", 0x1A: "7", 0x1B: "-", 0x1C: "8", 0x1D: "0", 0x1E: "]",
+    0x1F: "O", 0x20: "U", 0x21: "[", 0x22: "I", 0x23: "P", 0x25: "L",
+    0x26: "J", 0x27: "'", 0x28: "K", 0x29: ";", 0x2A: "\\", 0x2B: ",",
+    0x2C: "/", 0x2D: "N", 0x2E: "M", 0x2F: ".", 0x32: "`",
+}
+
+
+def mac_physical_key(event: QKeyEvent) -> int | None:
+    if sys.platform != "darwin":
+        return None
+    native_key = event.nativeVirtualKey()
+    if native_key == 0 and event.key() not in (ord("A"), ord("Ф"), ord("ф")):
+        return None  # A is key code 0; so are Qt events without native data.
+    char = _MAC_ANSI_KEYS.get(native_key)
+    return ord(char) if char else None
+
 
 def portable_combo(event: QKeyEvent) -> str:
     """Key event → portable text ("Ctrl+Shift+T"), non-Latin letters as Latin."""
@@ -76,6 +98,8 @@ def portable_combo(event: QKeyEvent) -> str:
             key = vk
         elif vk in _VK_OEM:
             key = ord(_VK_OEM[vk])
+    elif 0x7F < key < 0x01000000:
+        key = mac_physical_key(event) or key
     mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
     return QKeySequence(QKeyCombination(mods, Qt.Key(key))).toString(
         QKeySequence.SequenceFormat.PortableText)
@@ -209,6 +233,7 @@ class Field(QFrame):
             self.prefix.hide()
         self._value = ""
         self.ctrl_click = False        # T39: only the ⌛ field reacts to Ctrl+click
+        self.scrub_prefix_only = False
         self._origin: QPoint | None = None
         self._last_x = 0.0
         self._button = Qt.MouseButton.NoButton
@@ -266,6 +291,10 @@ class Field(QFrame):
             self.ctrl_clicked.emit()
             return True
         if event.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+            return False
+        if (self.scrub_prefix_only and event.button() == Qt.MouseButton.LeftButton
+                and not self.prefix.rect().contains(
+                    self.prefix.mapFromGlobal(event.globalPosition().toPoint()))):
             return False
         self._origin = event.globalPosition().toPoint()
         self._last_x = float(self._origin.x())

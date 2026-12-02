@@ -102,13 +102,11 @@ from .widgets import (
     button,
     dim_label,
     key_tip,
+    mac_physical_key,
 )
 
 VIDEO_FILTER = ("Video or frame (*.mp4 *.mkv *.mov *.m4v *.avi *.webm *.mts *.ts *.png *.jpg *.jpeg)"
                 ";;All files (*)")
-
-# Cocoa virtual key codes for the physical ANSI O, I and M keys.
-_MAC_LAYOUT_KEYS = {Qt.Key.Key_O: 0x1F, Qt.Key.Key_I: 0x22, Qt.Key.Key_M: 0x2E}
 
 
 def format_scale(value: float) -> str:
@@ -355,7 +353,7 @@ class _TitleStrip(QWidget):
         self.setObjectName("TitleStrip")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 0, 0, 0)
+        layout.setContentsMargins(82 if sys.platform == "darwin" else 12, 0, 0, 0)
         layout.setSpacing(8)
         icon = QLabel()
         icon.setPixmap(theme.app_icon().pixmap(16, 16))
@@ -383,6 +381,8 @@ class _TitleStrip(QWidget):
             b.clicked.connect(slot)
             layout.addWidget(b)
             self.buttons.append(b)
+            if sys.platform == "darwin":
+                b.hide()
         self.hide()
 
     def _toggle_maximized(self) -> None:
@@ -405,7 +405,7 @@ class _TitleStrip(QWidget):
             self.buttons[1].setText("❐" if restore else "□")
 
     def over_button(self, local: QPoint) -> bool:
-        return any(b.geometry().contains(local) for b in self.buttons)
+        return any(not b.isHidden() and b.geometry().contains(local) for b in self.buttons)
 
     # Elsewhere than Windows the strip isn't a native caption — move/maximize by hand.
     def mousePressEvent(self, event) -> None:
@@ -858,6 +858,8 @@ class MainWindow(QMainWindow):
         self.time_field.setToolTip("Current time")
         if self._v2_layout:
             self.time_field.setProperty("focusOutline", True)
+            self.time_field.scrub_prefix_only = True
+            self.time_field.unsetCursor()
         self.time_field.setText("00:00:00:00")   # T102 (a)
         self.time_field.committed.connect(self._time_field_committed)
         self.time_field.nudged.connect(self._nudge_position)
@@ -931,6 +933,9 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.format_button)
 
         self.fps_field = FitField("fps", 86) if self._v2_layout else Field("fps", 86)
+        if self._v2_layout:
+            self.fps_field.scrub_prefix_only = True
+            self.fps_field.unsetCursor()
         self.fps_field.setToolTip("Output frame rate (can't exceed the source)")
         self.fps_field.committed.connect(self._fps_committed)
         self.fps_field.nudged.connect(self._nudge_fps)
@@ -1031,6 +1036,7 @@ class MainWindow(QMainWindow):
             self.setMinimumWidth(width)
 
     def _install_menu_actions(self) -> None:
+        self._mac_menu_hotkeys = {}
         handlers = {
             "hotkeys": self.toggle_hotkeys,
             "settings": self._show_settings,
@@ -1054,10 +1060,17 @@ class MainWindow(QMainWindow):
             # Shift+\\ arrives as | on some layouts — accept both spellings
             keys = [QKeySequence(shortcut)] + [QKeySequence(k) for k in MENU_ALIASES.get(key, ())]
             action.setShortcuts(keys)
+            self._add_mac_hotkey(self._mac_menu_hotkeys, keys[0], handlers[key])
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             action.triggered.connect(handlers[key])
             self.addAction(action)
         self._menu_handlers = handlers
+
+    @staticmethod
+    def _add_mac_hotkey(bindings, sequence, handler) -> None:
+        if sys.platform == "darwin" and sequence.count() == 1:
+            combo = sequence[0]
+            bindings[(int(combo.key()), combo.keyboardModifiers())] = handler
 
     def eventFilter(self, obj, event):  # noqa: N802
         """T1: pressing anywhere outside the field being edited applies it (as Enter).
@@ -1085,14 +1098,17 @@ class MainWindow(QMainWindow):
         if (self._jkl is not None or self._jkl_tap is not None) \
                 and kind == QEvent.Type.WindowDeactivate and obj is self:
             self._jkl_end()                 # T67: the release would never come
-        if self._mac_layout_hotkeys and in_window \
+        if sys.platform == "darwin" and in_window \
                 and kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) \
-                and event.modifiers() == Qt.KeyboardModifier.NoModifier \
-                and event.text() and not event.text().isascii() \
                 and not isinstance(QApplication.focusWidget(), QLineEdit):
-            handler = self._mac_layout_hotkeys.get(event.nativeVirtualKey())
+            key = mac_physical_key(event)
+            mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            combo = (key, mods)
+            handler = ((self._mac_layout_hotkeys.get(combo) or self._mac_menu_hotkeys.get(combo))
+                       if key is not None and key != event.key() else None)
             if handler is not None:
-                if kind == QEvent.Type.KeyPress:
+                if kind == QEvent.Type.KeyPress and (
+                        not event.isAutoRepeat() or combo in self._mac_layout_hotkeys):
                     handler()
                 event.accept()
                 return True
@@ -1226,11 +1242,7 @@ class MainWindow(QMainWindow):
             if action_id in self.JKL_HOLD:          # T67: needs the release → eventFilter
                 self._jkl_keys[action_id] = sequence
                 continue
-            if sys.platform == "darwin" and sequence.count() == 1:
-                combo = sequence[0]
-                native_key = _MAC_LAYOUT_KEYS.get(combo.key())
-                if native_key is not None and combo.keyboardModifiers() == Qt.KeyboardModifier.NoModifier:
-                    self._mac_layout_hotkeys[native_key] = handlers[action_id]
+            self._add_mac_hotkey(self._mac_layout_hotkeys, sequence, handlers[action_id])
             shortcut = QShortcut(sequence, self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.activated.connect(handlers[action_id])
@@ -1243,6 +1255,7 @@ class MainWindow(QMainWindow):
                 shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
                 shortcut.activated.connect(self._minimize_window)
                 self._shortcuts.append(shortcut)
+                self._add_mac_hotkey(self._mac_layout_hotkeys, minimize, self._minimize_window)
         # T65: Esc only leaves fullscreen (fields / Settings / Hotkeys handle their own Esc);
         # skipped if the user gave Esc to an action
         if not any(QKeySequence(k) == QKeySequence(ESC_KEY[1])
@@ -1332,6 +1345,8 @@ class MainWindow(QMainWindow):
             vk = event.nativeVirtualKey()
             if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:       # == Qt.Key_0…9 / A…Z
                 keys.add(vk)
+        elif (physical_key := mac_physical_key(event)) is not None:
+            keys.add(physical_key)
         mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
         for action_id, seq in self._jkl_keys.items():
             if seq.count() != 1:
@@ -2876,11 +2891,22 @@ class MainWindow(QMainWindow):
         self._was_maximized = self.isMaximized()
         self._window_geometry = self.saveGeometry()
         self._fullscreen = True
+        mac = self._mac_fullscreen_observer
+        if self._v2_layout and mac and mac.enter():
+            self._apply_layout()
+            return
         self._show_fullscreen_layout(self.showFullScreen)
 
     def _leave_fullscreen(self, restore_maximized: bool) -> None:
         self._fullscreen = False
         self._show_cursor()
+        mac = self._mac_fullscreen_observer
+        if mac and mac.active:
+            mac.leave()
+            if not restore_maximized and self._was_maximized:
+                self.showNormal()
+            self._apply_layout()
+            return
         show = self.showMaximized if restore_maximized and self._was_maximized else self.showNormal
         self._show_fullscreen_layout(show)
 
@@ -2918,7 +2944,8 @@ class MainWindow(QMainWindow):
         if mods not in (Qt.KeyboardModifier.ControlModifier,
                         Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
             return False
-        return event.key() == Qt.Key.Key_E or (win_frame.ENABLED and event.nativeVirtualKey() == 0x45)
+        return (event.key() == Qt.Key.Key_E or mac_physical_key(event) == Qt.Key.Key_E
+                or (win_frame.ENABLED and event.nativeVirtualKey() == 0x45))
 
     def _window_drag_event(self, obj: QWidget, event) -> bool:
         """Drag with RMB anywhere or LMB on the fullscreen title outside its buttons."""
@@ -2930,7 +2957,8 @@ class MainWindow(QMainWindow):
             pos = event.globalPosition().toPoint()
             if pressed == left:
                 strip = self.title_strip
-                if not self._fullscreen or not (obj is strip or strip.isAncestorOf(obj)) \
+                if not (self._fullscreen or self._mac_hide_title()) \
+                        or not (obj is strip or strip.isAncestorOf(obj)) \
                         or strip.over_button(strip.mapFromGlobal(pos)):
                     return False
                 self._press_origin = "title"
@@ -2997,6 +3025,8 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
         if not getattr(self, "_ui_ready", False) or event.type() != QEvent.Type.WindowStateChange:
             return
+        if self._mac_fullscreen_observer and self._mac_fullscreen_observer.active:
+            return
         self.title_strip.sync()
         self._apply_pin()          # T45: fullscreen in/out must not drop it
         if sys.platform == "darwin" and self.isFullScreen() and not self._fullscreen:
@@ -3051,7 +3081,7 @@ class MainWindow(QMainWindow):
     def _restore_canvas_geometry(self, canvas: QRect) -> None:
         """Fit the new chrome around the previous canvas within this monitor."""
         self._root.activate()
-        offset = self.video.mapTo(self, QPoint())
+        offset = self.video.mapToGlobal(QPoint()) - self.geometry().topLeft()
         chrome = self.size() - self.video.size()
         available = self.screen().availableGeometry()
         bounds = available.marginsRemoved(self.windowHandle().frameMargins())
@@ -3086,7 +3116,8 @@ class MainWindow(QMainWindow):
             if self._expanded_caption:
                 # The windowed toolbar itself covers the caption area, with
                 # space left for the system buttons. Overlay modes keep Qt's inset.
-                self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, overlay)
+                respects_safe_area = self._fullscreen if sys.platform == "darwin" else overlay
+                self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, respects_safe_area)
             self._window_title.setVisible(not overlay)
             self._export_controls.setVisible(mode == "normal")
         else:
@@ -3121,7 +3152,7 @@ class MainWindow(QMainWindow):
             if self._v2_layout:
                 self._sync_v2_minimum_width()
         # macOS keeps its native caption in a window and reveals it in the fullscreen Space.
-        title_overlay = sys.platform != "darwin" and overlay
+        title_overlay = (sys.platform != "darwin" and overlay) or self._mac_hide_title()
         if not title_overlay:
             self._title_reveal.set_shown(False, animate=False)
         self._title_reveal.active = title_overlay
@@ -3146,6 +3177,10 @@ class MainWindow(QMainWindow):
         self._place_overlay()
         # leaving a compact mode in a narrow window: grow to what fits (nothing is clipped)
         QTimer.singleShot(0, self._fit_minimum)
+
+    def _mac_hide_title(self) -> bool:
+        return (sys.platform == "darwin" and self._v2_layout
+                and self._ui_mode == "hidden" and not self._fullscreen)
 
     def _fit_minimum(self) -> None:
         if self._fullscreen or self.isMaximized():
@@ -3461,8 +3496,9 @@ class MainWindow(QMainWindow):
                 and self._mac_fullscreen_observer is None):
             from .mac_fullscreen import FullscreenObserver
 
-            self._mac_fullscreen_observer = FullscreenObserver(self.effectiveWinId,
-                                                               self._mac_will_change_fullscreen)
+            self._mac_fullscreen_observer = FullscreenObserver(
+                self.effectiveWinId, self._mac_will_change_fullscreen,
+                self.toggle_fullscreen if self._v2_layout else None)
         if self._pinned():
             QTimer.singleShot(0, self._apply_pin)
         if not self._update_scheduled:
