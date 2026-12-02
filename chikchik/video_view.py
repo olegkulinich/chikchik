@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
@@ -46,6 +47,7 @@ class VideoView(VideoSurface):
     scrub_moved = Signal(int)          # frames from where the scrub started
     scrub_finished = Signal()
     menu_requested = Signal(QPoint)    # global position
+    fullscreen_requested = Signal()
     zoomed = Signal()                  # T101: the user changed the canvas zoom (wheel)
     _frame_ready = Signal()
     _seek_done = Signal()              # from mpv's event thread → GUI thread
@@ -59,6 +61,9 @@ class VideoView(VideoSurface):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.fullscreen_on_double_click = False
+        self._last_press_scrubbed = False
+        self._changing_canvas = False
         self.frame_duration_s: float | None = None   # for frame-accurate seeks
         import mpv  # imported late so app.py can prepare the DLL path first
 
@@ -157,6 +162,9 @@ class VideoView(VideoSurface):
         self.frame_size = (0, 0)          # crop space (after rotation)
         self.empty_text = "Drop video or Ctrl+O"
         self.crop_enabled = False
+        self.edge_crop = False
+        self.crop_editable = True
+        self._crop_hover = None
         self.crop = QRect()
         self._draft: QRect | None = None
         self._press: QPointF | None = None
@@ -294,27 +302,43 @@ class VideoView(VideoSurface):
             painter.fillRect(self.rect(), QColor(theme.VIDEO_BG))
             painter.setPen(QColor(theme.DIM))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_text)
-        elif self.crop_enabled or self._draft is not None:
+        elif self.crop_overlay_visible():
             self._paint_crop(painter)
         painter.end()
 
-    def _paint_crop(self, painter: QPainter) -> None:
-        rect = self._draft or self.crop
+    def crop_overlay_visible(self) -> bool:
+        return self.crop_enabled or self._draft is not None or self._crop_hover is not None
+
+    def _paint_crop(self, painter: QPainter, shade_bounds: QRectF | None = None) -> None:
+        rect = self._draft or self._crop_bounds()
         if rect.isNull():
             return
-        shown = self.frame_to_view(rect)
-        shade = QPainterPath()
-        shade.setFillRule(Qt.FillRule.OddEvenFill)
-        shade.addRect(QRectF(self.video_rect()))
-        shade.addRect(shown)
-        painter.fillPath(shade, QColor(0, 0, 0, 140))
+        shown = self.frame_to_view(rect) if self._draft is not None else self._crop_outline()
+        if self.crop_enabled or self._draft is not None:
+            shade = QPainterPath()
+            shade.setFillRule(Qt.FillRule.OddEvenFill)
+            shade.addRect(self.video_rect() if shade_bounds is None else shade_bounds)
+            shade.addRect(shown)
+            painter.fillPath(shade, QColor(0, 0, 0, 140))
         pen = QPen(QColor(theme.CROP), 1)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         line = shown.adjusted(0.5, 0.5, -0.5, -0.5)
         painter.drawRect(line)
-        if self.crop_enabled:
+        if self.edge_crop:
+            zone = self._edges if self._gesture == "resize" else self._crop_hover
+            if zone is not None:
+                hx, hy = zone
+                x = line.left() if hx == "L" else line.right() if hx == "R" else line.center().x()
+                y = line.top() if hy == "T" else line.bottom() if hy == "B" else line.center().y()
+                # Keep the handle inside the viewport when the picture fills the window.
+                half = self.HANDLE // 2
+                x = max(half, min(self.width() - half - 1, round(x)))
+                y = max(half, min(self.height() - half - 1, round(y)))
+                painter.setBrush(QColor(theme.CROP_HANDLE))
+                painter.drawRect(QRect(x - half, y - half, self.HANDLE - 1, self.HANDLE - 1))
+        elif self.crop_enabled:
             self._paint_handles(painter, line)
 
     HANDLE = 7          # T108: corner squares, odd → centred on the 1 px line (3 px each side)
@@ -483,6 +507,20 @@ class VideoView(VideoSurface):
     def resizeEvent(self, event) -> None:
         """Keep the real scale (100% stays 100%); a wheel zoom that ends up below fit → fit."""
         super().resizeEvent(event)
+        if not self._changing_canvas:
+            self._resize_zoom()
+
+    @contextmanager
+    def canvas_transition(self):
+        """Update renderer geometry once the new window layout is in place."""
+        self._changing_canvas = True
+        try:
+            yield
+        finally:
+            self._changing_canvas = False
+            self._resize_zoom()
+
+    def _resize_zoom(self) -> None:
         if self._scale is not None and not self._actual \
                 and self._scale <= self.fit_scale() * 1.0001:
             self._scale = None
@@ -508,6 +546,9 @@ class VideoView(VideoSurface):
 
     # ---------------------------------------------- mpv thread → cache
     def _on_property(self, name: str, value) -> None:      # mpv event thread
+        if name == "pause" and USE_D3D11 and self._fullscreen_holding:
+            # Keep the user-facing transport state while fullscreen holds mpv.
+            return
         self._state[name] = value
         if name == "time-pos" and perf_log.ENABLED and value is not None and self.frame_duration_s:
             perf_log.log(f"shown  frame {round(value / self.frame_duration_s)}")
@@ -875,6 +916,8 @@ class VideoView(VideoSurface):
                 self._resume_t0 = None
         self._resume_after = False             # T115: any explicit pause/play wins
         self._state["pause"] = paused          # optimistic: the play button reacts at once
+        if USE_D3D11 and self._fullscreen_holding:
+            return  # The fullscreen handoff sends the requested state when it releases mpv.
         if not paused:
             self._wake_audio()                 # T93: before pause=no, commands go in order
         self._command("set", "pause", "yes" if paused else "no")
@@ -962,6 +1005,7 @@ class VideoView(VideoSurface):
     def shutdown(self) -> None:
         if USE_D3D11:
             self._closing = True
+            self.finish_fullscreen_transition()
             self._replacement_capture = None
             self._reveal_timer.stop()
             self.layer.hide()
@@ -991,6 +1035,7 @@ class VideoView(VideoSurface):
     # Ctrl+press anywhere moves the rect, any other press draws a new one.
     def set_crop_enabled(self, enabled: bool) -> None:
         self.crop_enabled = enabled
+        self._crop_hover = None
         self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
         self.update()
 
@@ -998,11 +1043,24 @@ class VideoView(VideoSurface):
         self.crop = QRect(rect)
         self.update()
 
+    def _crop_bounds(self) -> QRect:
+        if self.edge_crop and not self.crop_enabled:
+            return self.visible_frame_rect() or self.crop
+        return self.crop
+
+    def _crop_outline(self) -> QRectF:
+        if self.edge_crop and not self.crop_enabled:
+            return self.video_rect().intersected(QRectF(self.rect()))
+        return self.frame_to_view(self.crop)
+
     def _zone_at(self, pos: QPointF) -> tuple[str | None, str | None] | None:
         """T52: the edge / corner under pos (screen px zones), nearest one wins."""
-        if not self.crop_enabled or self.crop.isNull() or not self.has_video:
+        if (self.crop.isNull() or not self.has_video
+                or not (self.crop_editable if self.edge_crop else self.crop_enabled)):
             return None
-        r = self.frame_to_view(self.crop)
+        r = self._crop_outline()
+        if r.isEmpty():
+            return None
         x, y = pos.x(), pos.y()
         best, best_d = None, None
         for hx, cx in (("L", r.left()), ("R", r.right())):
@@ -1013,7 +1071,8 @@ class VideoView(VideoSurface):
                         best, best_d = (hx, hy), d
         if best is not None:
             return best
-        z = self.EDGE_ZONE
+        # Leave a usable zone just inside the native resize band in Hide UI.
+        z = self.EDGE_ZONE + 4 if self.edge_crop else self.EDGE_ZONE
         if r.top() - z <= y <= r.bottom() + z:
             for hx, cx in (("L", r.left()), ("R", r.right())):
                 if abs(x - cx) <= z and (best_d is None or abs(x - cx) < best_d):
@@ -1033,18 +1092,32 @@ class VideoView(VideoSurface):
 
     def cursor_at(self, pos: QPointF, modifiers) -> Qt.CursorShape:
         """Hover cursor (also asked by the window for its band around the view)."""
-        if not self.crop_enabled or not self.has_video:
+        if not self.has_video or (self.edge_crop and not self.crop_editable):
             return Qt.CursorShape.ArrowCursor
-        if modifiers & Qt.KeyboardModifier.ControlModifier and not self.crop.isNull():
+        if (self.crop_enabled and modifiers & Qt.KeyboardModifier.ControlModifier
+                and not self.crop.isNull()):
             return Qt.CursorShape.SizeAllCursor
         zone = self._zone_at(pos)
-        return self._ZONE_CURSORS[zone] if zone else Qt.CursorShape.CrossCursor
+        if zone:
+            return self._ZONE_CURSORS[zone]
+        return Qt.CursorShape.CrossCursor if self.crop_enabled else Qt.CursorShape.ArrowCursor
 
     def hover_at(self, pos: QPointF, modifiers) -> None:
         if self._press is None and self._pan is None:
             shape = self.cursor_at(pos, modifiers)
             if self.cursor().shape() != shape:
                 self.setCursor(shape)
+            if self.edge_crop:
+                zone = self._zone_at(pos) if shape in self._ZONE_CURSORS.values() else None
+                if zone != self._crop_hover:
+                    self._crop_hover = zone
+                    self.update()
+
+    def leaveEvent(self, event) -> None:
+        if self._crop_hover is not None:
+            self._crop_hover = None
+            self.update()
+        super().leaveEvent(event)
 
     # A press anywhere — in the black bars or (forwarded by the window) in the
     # margin around the view — starts a gesture; a drawn frame's start point is
@@ -1052,6 +1125,7 @@ class VideoView(VideoSurface):
     def press_at(self, pos: QPointF, event=None) -> None:
         if not self.has_video:
             return
+        self._last_press_scrubbed = False
         modifiers = event.modifiers() if event is not None else Qt.KeyboardModifier.NoModifier
         self._press = QPointF(pos)
         self._press_frame = self.view_to_frame(pos)
@@ -1060,16 +1134,19 @@ class VideoView(VideoSurface):
                               else self.mapToGlobal(pos.toPoint()))
         self._press_pen = event is not None and _is_pen(event)
         self._draft = None
-        self._rect0 = QRectF(self.crop)
-        if not self.crop_enabled:
+        self._rect0 = QRectF(self._crop_bounds())
+        zone = self._zone_at(pos)
+        if (self.crop_enabled and self.crop_editable
+                and modifiers & Qt.KeyboardModifier.ControlModifier and not self.crop.isNull()):
+            self._gesture = "move"                                   # T51
+        elif zone:
+            self._gesture = "resize"
+            self._edges = zone
+        elif not self.crop_enabled or not self.crop_editable:
             self._gesture = "scrub"
             self._scrubbing = False
-        elif modifiers & Qt.KeyboardModifier.ControlModifier and not self.crop.isNull():
-            self._gesture = "move"                                   # T51
         else:
-            zone = self._zone_at(pos)
-            self._gesture = "resize" if zone else "draw"             # T52 / D1.1
-            self._edges = zone or (None, None)
+            self._gesture = "draw"                                  # D1.1
 
     def move_to(self, pos: QPointF, event=None) -> None:
         modifiers = event.modifiers() if event is not None else Qt.KeyboardModifier.NoModifier
@@ -1100,6 +1177,7 @@ class VideoView(VideoSurface):
             return
         gesture, draft = self._gesture, self._draft
         if gesture == "scrub":
+            self._last_press_scrubbed = self._scrubbing
             self._scrub_end()
         elif draft is not None:
             if gesture == "draw":
@@ -1234,6 +1312,20 @@ class VideoView(VideoSurface):
             self._pan = event.position()
             return
         self.move_to(event.position(), event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        pos = event.position()
+        if (self.fullscreen_on_double_click and self.has_video
+                and (not self.crop_enabled or (USE_D3D11 and self.live_fullscreen_enabled
+                                               and self.composition is not None and self.is_fit()))
+                and event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and self._press is None and self._pan is None and not self._last_press_scrubbed
+                and self._zone_at(pos) is None and self.video_rect().contains(pos)):
+            event.accept()
+            self.fullscreen_requested.emit()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

@@ -376,6 +376,8 @@ class Field(QFrame):
             self.wheelEvent(event)
             return True
         if obj is self.edit:
+            if self.property("focusOutline") and kind in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+                theme.set_flag(self, "editing", kind == QEvent.Type.FocusIn)
             if kind == QEvent.Type.FocusIn and self._select_press is None:
                 QTimer.singleShot(0, self.edit.selectAll)   # mouse: selected on release
             elif kind == QEvent.Type.FocusOut:
@@ -392,6 +394,34 @@ class Field(QFrame):
         self.edit.setText(self._value)
         self.set_error(False)
         self.edit.clearFocus()
+
+
+class FitField(Field):
+    """Fit the displayed value while reserving room for typing on focus."""
+
+    def __init__(self, prefix: str, editing_width: int):
+        super().__init__(prefix, editing_width)
+        self._editing_width = editing_width
+        self.edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.edit.textChanged.connect(self._fit_width)
+
+    def _fit_width(self) -> None:
+        if self.edit.hasFocus():
+            return
+        layout = self.layout()
+        margins = layout.contentsMargins()
+        text_width = self.edit.fontMetrics().horizontalAdvance(self._value)
+        self.setFixedWidth(margins.left() + self.prefix.sizeHint().width() + layout.spacing()
+                           + max(text_width, self.edit.fontMetrics().horizontalAdvance("00"))
+                           + margins.right() + 6)  # QLineEdit's internal padding and caret
+
+    def eventFilter(self, obj, event):
+        if obj is self.edit:
+            if event.type() == QEvent.Type.FocusIn:
+                self.setFixedWidth(max(self.width(), self._editing_width))
+            elif event.type() == QEvent.Type.FocusOut:
+                QTimer.singleShot(0, self, self._fit_width)
+        return super().eventFilter(obj, event)
 
 
 # ------------------------------------------------------- special buttons
@@ -624,6 +654,10 @@ class Timeline(QWidget):
         self.trim_in = 0.0
         self.trim_out = 0.0
         self.trim_enabled = False
+        self.edge_trim = False
+        self.trim_editable = True
+        self._trim_hover = None
+        self._inactive_edge_press = False
         self.view_start = 0.0
         self.view_end = 0.0
         self._drag: str | None = None   # "seek" | "in" | "out" | "range"
@@ -649,6 +683,7 @@ class Timeline(QWidget):
         if frame_duration:
             self.frame_duration = frame_duration
         self.view_start, self.view_end = 0.0, self.duration
+        self._trim_hover = None
         self.update()
 
     def set_position(self, position: float) -> None:
@@ -667,6 +702,7 @@ class Timeline(QWidget):
 
     def set_trim_enabled(self, enabled: bool) -> None:
         self.trim_enabled = enabled
+        self._trim_hover = None
         self.update()
 
     def set_frame_offset(self, offset: int) -> None:
@@ -718,6 +754,14 @@ class Timeline(QWidget):
         return min(self.duration, frames_visible * self.frame_duration)
 
     def _edge_at(self, x: float) -> str | None:
+        if self.edge_trim:
+            if self.duration <= 0 or not self.trim_editable:
+                return None
+            positions = ((self._x(self.trim_in), self._x(self.trim_out)) if self.trim_enabled
+                         else (0, self.width() - 1))
+            candidates = [(abs(x - px), name) for name, px in zip(("in", "out"), positions)
+                          if 0 <= px < self.width() and abs(x - px) <= self.EDGE]
+            return min(candidates)[1] if candidates else None
         if self.duration <= 0 or not self.trim_enabled:
             return None
         if abs(x - self._x(self.trim_in)) <= self.EDGE:
@@ -725,6 +769,23 @@ class Timeline(QWidget):
         if abs(x - self._x(self.trim_out)) <= self.EDGE:
             return "out"
         return None
+
+    def _pointer_edge(self, event) -> str | None:
+        if self.edge_trim and (event.position().y() <= self.MINIMAP_H
+                               or event.modifiers() & Qt.KeyboardModifier.AltModifier):
+            return None
+        return self._edge_at(event.position().x())
+
+    def _set_trim_hover(self, edge: str | None) -> None:
+        self.setCursor(Qt.CursorShape.SizeHorCursor if edge else Qt.CursorShape.ArrowCursor)
+        if self.edge_trim and edge != self._trim_hover:
+            self._trim_hover = edge
+            self.update()
+
+    def leaveEvent(self, event) -> None:
+        if self.edge_trim and not self._drag and self._pan is None:
+            self._set_trim_hover(None)
+        super().leaveEvent(event)
 
     # --- ruler
     def _frame_label_step(self) -> float:
@@ -817,6 +878,15 @@ class Timeline(QWidget):
                 p.fillRect(QRectF(vx1, 0, max(2.0, vx2 - vx1 + 1), self.MINIMAP_H),
                            QColor(theme.MINIMAP_VIEW))
             p.fillRect(QRect(round(self.position * scale), 0, 1, self.MINIMAP_H + 1), QColor(theme.PLAYHEAD))
+            if self.edge_trim and self.trim_editable:
+                edge = self._drag if self._drag in ("in", "out") else self._trim_hover
+                if edge:
+                    t = self.trim_in if edge == "in" else self.trim_out
+                    x = (round(self._x(t)) if self.trim_enabled else 0 if edge == "in" else w - 1)
+                    color = QColor(theme.HOVER_EDGE)
+                    p.fillRect(QRect(x, self.MINIMAP_H, 1, h - self.MINIMAP_H), color)
+                    if 0 <= x < w:
+                        p.fillRect(QRect(max(0, min(x - 3, w - 7)), h // 2 - 3, 7, 7), color)
         p.end()
 
     # --- zoom / pan
@@ -849,13 +919,16 @@ class Timeline(QWidget):
         self._moved = False
         self.fine, self._fine_anchor, self._park_x = False, None, None
         if (event.modifiers() & Qt.KeyboardModifier.ControlModifier and self.trim_enabled
-                and self.trim_out > self.trim_in):
+                and self.trim_out > self.trim_in and (not self.edge_trim or self.trim_editable)):
             # T51: Ctrl+Drag anywhere moves the Trim range as a whole (a click does nothing)
             self._drag = "range"
             self._range0 = (self.trim_in, self.trim_out)
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
-        self._drag = self._edge_at(x) or "seek"
+        self._drag = self._pointer_edge(event) or "seek"
+        self._inactive_edge_press = self.edge_trim and not self.trim_enabled and self._drag != "seek"
+        if self.edge_trim:
+            self._set_trim_hover(None if self._drag == "seek" else self._drag)
         if self._drag == "seek" and event.modifiers() & Qt.KeyboardModifier.AltModifier:
             # Alt+press: frame scrub from where the playhead is — no jump to the cursor
             self.fine, self._fine_anchor, self._moved = True, (x, self.position), True
@@ -874,8 +947,7 @@ class Timeline(QWidget):
             self._set_view(start - (x - press_x) / max(1, self.width() - 1) * self._span(), self._span())
             return
         if not self._drag:
-            edge = self._edge_at(x)
-            self.setCursor(Qt.CursorShape.SizeHorCursor if edge else Qt.CursorShape.ArrowCursor)
+            self._set_trim_hover(self._pointer_edge(event))
             return
         alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier) and self._drag == "seek"
         if alt and self._fine_anchor is None:
@@ -919,7 +991,15 @@ class Timeline(QWidget):
                 self.seek_requested.emit(self.position, True)     # the frame found with Alt
             else:
                 self._apply(event.position().x(), final=True)
-        if self._drag == "range":
+        elif self._inactive_edge_press:
+            self.position = self._t(event.position().x())
+            self.seek_requested.emit(self.position, True)
+        self._inactive_edge_press = False
+        if self.edge_trim:
+            self._set_trim_hover(self._pointer_edge(event) if self.rect().contains(
+                event.position().toPoint()) else None)
+            self.update()
+        elif self._drag == "range":
             self.setCursor(Qt.CursorShape.SizeHorCursor if self._edge_at(event.position().x())
                            else Qt.CursorShape.ArrowCursor)
         self._drag = None

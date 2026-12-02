@@ -30,6 +30,7 @@ VIDEO_BG = "#000000"
 CROP = "#00F0FF"      # bright cyan — inverse of the red playhead
 CROP_HANDLE = "#FFFFFF"   # T108: corner handle fill (stroke = CROP)
 PLAYHEAD = "#FF2A2A"
+HOVER_EDGE = "#D9D9D9"
 TRIM_RANGE = ACTIVE   # same teal as the active Crop button
 
 # Sizes (everything on the 8 px grid)
@@ -182,6 +183,7 @@ QPushButton[seg="true"]:checked:disabled {{ color: {DIM}; background: {ACTIVE}; 
 QPushButton[keycap="true"] {{ background: {FIELD}; color: {TEXT}; padding: 0 8px; }}
 QPushButton[keycap="true"][empty="true"] {{ color: {DIM}; }}
 QWidget#Panels[overlay="true"] {{ background: {WINDOW}; }}
+QWidget#FloatingTool {{ background: {WINDOW}; border-radius: 6px; }}
 QWidget#TitleStrip {{ background: {WINDOW}; }}
 QPushButton#TitleButton, QPushButton#TitleClose {{
     background: transparent; border: none; border-radius: 0; padding: 0; color: {DIM};
@@ -192,6 +194,23 @@ QPushButton#TitleClose:hover {{ background: #C42B1C; color: #FFFFFF; }}
 QPushButton#RecentRemove {{ background: transparent; border: none; color: {DIM}; padding: 0;
     min-height: 20px; max-height: 20px; }}
 QPushButton#RecentRemove:hover {{ background: {ACTIVE_HOVER}; color: {TEXT}; }}
+QPushButton#WindowRecents, QPushButton#WindowPlay, QPushButton#WindowLoop, QPushButton#EmptyOpen {{
+    background: transparent;
+}}
+QPushButton#WindowPlay, QPushButton#WindowLoop, QPushButton#EmptyOpen {{ padding: 0; }}
+QPushButton#WindowRecents {{ color: {TEXT}; }}
+QPushButton#WindowPlay:hover, QPushButton#WindowLoop:hover,
+QPushButton#EmptyOpen:hover {{ background: {BUTTON_HOVER}; }}
+QPushButton#WindowLoop:checked {{ background: {ACTIVE}; }}
+QPushButton#WindowRecents:disabled {{ color: {DIM}; background: transparent; }}
+QPushButton#WindowRecents[hovered="true"]:enabled,
+QPushButton#WindowRecents[popupOpen="true"]:enabled, QPushButton#WindowRecents:pressed {{
+    background: {BUTTON_HOVER};
+}}
+QPushButton#EmptyOpen {{ min-height: 40px; max-height: 40px; }}
+QWidget#WindowTransport {{ border-top: 1px solid {BUTTON}; }}
+QPushButton#WindowExport:enabled {{ background: #087fc8; color: #fff; }}
+QPushButton#WindowExport:enabled:hover {{ background: #1397e7; }}
 QPushButton#PopoverClose {{ background: transparent; border: none; color: {DIM}; padding: 0;
     min-width: 20px; max-width: 20px; min-height: 20px; max-height: 20px; }}
 QPushButton#PopoverClose:hover {{ background: transparent; color: {TEXT}; }}
@@ -212,6 +231,7 @@ QFrame#Field {{
     border-radius: {RADIUS}px;
 }}
 QFrame#Field[error="true"] {{ background: {ERROR_BG}; }}
+QFrame#Field[focusOutline="true"][editing="true"] {{ border: 1px solid {HOVER_EDGE}; }}
 QFrame#Field[seg="first"] {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
 QFrame#Field[seg="mid"] {{ border-radius: 0; }}
 QFrame#Field[seg="last"] {{ border-top-left-radius: 0; border-bottom-left-radius: 0; }}
