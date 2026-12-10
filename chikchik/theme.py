@@ -148,6 +148,8 @@ def v2_icon(name: str, *, checkable: bool = False) -> QIcon:
     if checkable:
         icon.addFile(str(asset_path(f"icons/v2/{name}-active.svg")),
                      mode=QIcon.Mode.Normal, state=QIcon.State.On)
+        icon.addFile(str(asset_path(f"icons/v2/{name}.svg")),
+                     mode=QIcon.Mode.Disabled, state=QIcon.State.On)
     return icon
 
 
@@ -286,6 +288,7 @@ QPushButton[keycap="true"] {{ background: {FIELD}; color: {TEXT}; padding: 0 8px
 QPushButton[keycap="true"][empty="true"] {{ color: {DIM}; }}
 QWidget#Panels[overlay="true"] {{ background: {WINDOW}; }}
 QWidget#FloatingTool {{ background: {PILL_FILL}; border: 1px solid {PILL_BORDER}; border-radius: {PILL_RADIUS}px; }}
+QPushButton#CaptionLight {{ min-height: 14px; max-height: 14px; padding: 0; }}
 QPushButton#V2Clear {{ background: transparent; padding: 0; border-radius: 12px; }}
 QPushButton#V2Clear:hover:enabled {{ background: transparent; }}
 QPushButton#V2TitleTool {{ background: transparent; padding: 0; border-radius: 12px; }}

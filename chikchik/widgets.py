@@ -1,7 +1,7 @@
 """Small custom widgets: fields, buttons, timeline, popover, toast."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QKeyCombination, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtCore import QEvent, QKeyCombination, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, QKeyCombination, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -26,6 +26,99 @@ from PySide6.QtGui import QCursor, QFont, QFontDatabase, QInputDevice, QPointing
 from . import perf_log, win_frame
 from . import theme
 from . import timecode
+
+if sys.platform == "darwin":
+    from .mac_relative_drag import relative_drag
+
+
+def is_macos_trackpad_scroll(event) -> bool:
+    # Cocoa also supplies pixel deltas for a wheel mouse. Phases distinguish
+    # a continuous scroll stream from ordinary wheel notches.
+    return sys.platform == "darwin" and event.phase() != Qt.ScrollPhase.NoScrollPhase
+
+
+class TrackpadAxis:
+    """Wait for intentional motion, then keep one axis for the scroll stream."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.horizontal: bool | None = None
+        self._pending = QPoint()
+
+    def motion(self, delta: QPoint) -> int:
+        if self.horizontal is None:
+            self._pending += delta
+            if max(abs(self._pending.x()), abs(self._pending.y())) < 3:
+                return 0
+            delta = self._pending
+            self.horizontal = abs(delta.x()) > abs(delta.y())
+        return delta.x() if self.horizontal else delta.y()
+
+
+class TrackpadPan:
+    """Use native momentum when delivered, or coast from the last pan samples."""
+
+    def __init__(self, widget, move):
+        self._widget = widget
+        self._move = move
+        self._timer = QTimer(widget)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+        self.stop()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._last = None
+        self._velocity = QPointF()
+        self._native = False
+        self._accept_momentum = False
+
+    def begin_pan(self) -> None:
+        self.stop()
+        # Cocoa can send a second, empty ScrollBegin at the momentum handoff.
+        # The canvas already owns this pan, even without a velocity sample.
+        self._accept_momentum = True
+
+    def drag(self, delta: QPointF) -> None:
+        if delta.isNull():
+            return
+        self._timer.stop()
+        now = time.monotonic()
+        dt = 0.016 if self._last is None else max(0.008, now - self._last)
+        speed = delta / dt
+        self._velocity = self._velocity * 0.45 + speed * 0.55 if dt < 0.060 else speed
+        self._last = now
+        self._accept_momentum = True
+        self._move(delta)
+
+    def coast(self, delta: QPointF) -> None:
+        if self._accept_momentum and not delta.isNull():
+            self._native = True
+            self._timer.stop()
+            self._move(delta)
+
+    def release(self) -> None:
+        if self._native:
+            self.stop()
+        elif (self._last is not None and time.monotonic() - self._last < 0.075
+              and math.hypot(self._velocity.x(), self._velocity.y()) >= 90):
+            self._tick_time = time.monotonic()
+            self._timer.start()
+        else:
+            self.stop()
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        dt = min(0.040, now - self._tick_time)
+        self._tick_time = now
+        self._velocity *= math.exp(-9.0 * dt)
+        if (not self._widget.isVisible()
+                or math.hypot(self._velocity.x(), self._velocity.y()) < 18
+                or not self._move(self._velocity * dt)):
+            self.stop()
 
 
 def button(text: str = "", checkable: bool = False, tooltip: str = "") -> QPushButton:
@@ -66,6 +159,28 @@ def key_tip(text: str, key: str, note: str = "") -> str:
 _VK_OEM = {0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
            0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'"}
 
+# Carbon virtual key codes for the printable keys on a US ANSI keyboard.
+_MAC_ANSI_KEYS = {
+    0x00: "A", 0x01: "S", 0x02: "D", 0x03: "F", 0x04: "H", 0x05: "G",
+    0x06: "Z", 0x07: "X", 0x08: "C", 0x09: "V", 0x0B: "B", 0x0C: "Q",
+    0x0D: "W", 0x0E: "E", 0x0F: "R", 0x10: "Y", 0x11: "T", 0x12: "1",
+    0x13: "2", 0x14: "3", 0x15: "4", 0x16: "6", 0x17: "5", 0x18: "=",
+    0x19: "9", 0x1A: "7", 0x1B: "-", 0x1C: "8", 0x1D: "0", 0x1E: "]",
+    0x1F: "O", 0x20: "U", 0x21: "[", 0x22: "I", 0x23: "P", 0x25: "L",
+    0x26: "J", 0x27: "'", 0x28: "K", 0x29: ";", 0x2A: "\\", 0x2B: ",",
+    0x2C: "/", 0x2D: "N", 0x2E: "M", 0x2F: ".", 0x32: "`",
+}
+
+
+def mac_physical_key(event: QKeyEvent) -> int | None:
+    if sys.platform != "darwin":
+        return None
+    native_key = event.nativeVirtualKey()
+    if native_key == 0 and event.key() not in (ord("A"), ord("Ф"), ord("ф")):
+        return None  # A is key code 0; so are Qt events without native data.
+    char = _MAC_ANSI_KEYS.get(native_key)
+    return ord(char) if char else None
+
 
 def portable_combo(event: QKeyEvent) -> str:
     """Key event → portable text ("Ctrl+Shift+T"), non-Latin letters as Latin."""
@@ -76,6 +191,8 @@ def portable_combo(event: QKeyEvent) -> str:
             key = vk
         elif vk in _VK_OEM:
             key = ord(_VK_OEM[vk])
+    elif 0x7F < key < 0x01000000:
+        key = mac_physical_key(event) or key
     mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
     return QKeySequence(QKeyCombination(mods, Qt.Key(key))).toString(
         QKeySequence.SequenceFormat.PortableText)
@@ -171,8 +288,8 @@ class Field(QFrame):
     Enter applies, Esc reverts; both return focus to the video; Tab → the next field.
     Drag on the label (or the padding) with LMB, or anywhere with MMB, or turn the
     wheel → `nudged(steps, coarse)`; ↑/↓ while editing too; Shift = coarse step.
-    Dragging is endless (Blender-style): the hidden cursor is quietly put back to the
-    press point every WARP px.
+    Mouse dragging is endless off macOS: the hidden cursor is quietly put back to
+    the press point every WARP px.
     """
 
     committed = Signal(str)
@@ -214,6 +331,7 @@ class Field(QFrame):
         self.clickable_prefix = False
         self.scrub_prefix_only = False
         self.scrub_while_editing = False
+        self.relative_primary_drag = False
         self._origin: QPoint | None = None
         self._last_x = 0.0
         self._button = Qt.MouseButton.NoButton
@@ -221,6 +339,9 @@ class Field(QFrame):
         self._scrubbing = False
         self._pen = False
         self._acc = 0.0
+        self._trackpad_axis = TrackpadAxis()
+        self._trackpad_remainder = 0
+        self._trackpad_scrubbing = False
         self._select_press: QPoint | None = None   # 12.25: LMB on the value → text select
         for widget in (self.edit, self.prefix):
             widget.installEventFilter(self)
@@ -252,6 +373,8 @@ class Field(QFrame):
         theme.set_flag(self, "error", error)
 
     def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        if not enabled:
+            self._finish_trackpad_scroll()
         self.edit.setEnabled(enabled)
 
     # --- keyboard
@@ -302,31 +425,55 @@ class Field(QFrame):
         if self._origin is None:
             return False
         if not event.buttons() & self._button:
-            self.cancel_scrub()
+            self.cancel_mouse_scrub()
             return False
         origin = QPointF(self._origin)
+        warp_cursor = sys.platform != "darwin" and not self._pen
+        use_relative = (sys.platform == "darwin" and self.relative_primary_drag
+                        and self._button == Qt.MouseButton.LeftButton and not self._pen)
         if not self._scrubbing:
             if abs(event.globalPosition().x() - origin.x()) < self.SCRUB_THRESHOLD:
                 return True
             self._scrubbing = True
             self.scrub_started.emit()
+            locked = use_relative and relative_drag.begin(self, self._relative_motion, self._cancel_scrub)
             QApplication.setOverrideCursor(
-                Qt.CursorShape.SizeHorCursor if self._pen else Qt.CursorShape.BlankCursor)
-        # The real cursor, not the event: events queued while the window was busy
-        # still carry positions from before the warp and made the value jump
-        # back and forth (4.1.0). Pen: absolute positions, the event is fine.
-        pos = event.globalPosition() if self._pen else QPointF(QCursor.pos())
-        self._acc += pos.x() - self._last_x
+                Qt.CursorShape.BlankCursor if warp_cursor or locked else Qt.CursorShape.SizeHorCursor)
+        if use_relative and relative_drag.owner is self:
+            return True
+        # Queued events can still carry positions from before a warp.
+        pos = QPointF(QCursor.pos()) if warp_cursor else event.globalPosition()
+        self._scrub_delta(pos.x() - self._last_x, event.modifiers())
         self._last_x = pos.x()
-        steps = int(self._acc / self.PX_PER_STEP)
-        if steps:
-            self._acc -= steps * self.PX_PER_STEP
-            coarse = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-            self.nudged.emit(steps, coarse)
-        if not self._pen and max(abs(pos.x() - origin.x()), abs(pos.y() - origin.y())) > self.WARP:
+        if warp_cursor and max(abs(pos.x() - origin.x()), abs(pos.y() - origin.y())) > self.WARP:
             QCursor.setPos(self._origin)
             self._last_x = origin.x()
         return True
+
+    def _relative_motion(self, distance: float) -> None:
+        self._scrub_delta(distance, QApplication.queryKeyboardModifiers())
+
+    def _scrub_delta(self, distance: float, modifiers) -> None:
+        self._acc += distance
+        steps = int(self._acc / self.PX_PER_STEP)
+        if steps:
+            self._acc -= steps * self.PX_PER_STEP
+            coarse = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+            self.nudged.emit(steps, coarse)
+
+    def _cancel_scrub(self) -> None:
+        self._origin = None
+        self._scrubbing = False
+        QApplication.restoreOverrideCursor()
+        self.scrub_finished.emit()
+
+    def cancel_mouse_scrub(self) -> None:
+        self._origin = None
+        self._button = Qt.MouseButton.NoButton
+        if self._scrubbing:
+            if sys.platform == "darwin":
+                relative_drag.end(self)
+            self._cancel_scrub()
 
     def _release(self, event) -> bool:
         if self._origin is None or event.button() != self._button:
@@ -335,10 +482,11 @@ class Field(QFrame):
         origin, self._origin = self._origin, None
         self._scrubbing = False
         if was_scrubbing:
-            if not self._pen:
+            if sys.platform == "darwin":
+                relative_drag.end(self)
+            elif not self._pen:
                 QCursor.setPos(origin)       # cursor reappears where the scrub started
-            QApplication.restoreOverrideCursor()
-            self.scrub_finished.emit()
+            self._cancel_scrub()
         elif self._prefix_click:
             pos = event.globalPosition()
             if abs(pos.x() - origin.x()) < self.SCRUB_THRESHOLD and self.prefix.rect().contains(
@@ -347,14 +495,6 @@ class Field(QFrame):
         elif self._button == Qt.MouseButton.LeftButton:
             self.edit.setFocus(Qt.FocusReason.MouseFocusReason)
         return True
-
-    def cancel_scrub(self) -> None:
-        self._origin = None
-        self._button = Qt.MouseButton.NoButton
-        if self._scrubbing:
-            self._scrubbing = False
-            QApplication.restoreOverrideCursor()
-            self.scrub_finished.emit()
 
     def mousePressEvent(self, event) -> None:
         if not self._press(event):
@@ -371,17 +511,59 @@ class Field(QFrame):
     def wheelEvent(self, event) -> None:
         if not self.edit.isEnabled():
             return
+        if is_macos_trackpad_scroll(event):
+            self._trackpad_scroll(event)
+            event.accept()
+            return
         delta = event.angleDelta().y() or event.angleDelta().x()
         steps = round(delta / 120) or (1 if delta > 0 else -1 if delta < 0 else 0)
+        self._wheel_steps(steps, event.modifiers())
+        event.accept()
+
+    def _wheel_steps(self, steps: int, modifiers) -> None:
         if steps:
-            coarse = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            coarse = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
             if self.edit.hasFocus():
                 # Editing: like ↑/↓ — apply typed text, step, show and select the value
                 # (otherwise Enter would later re-apply the stale text and undo the wheel).
                 self._arrow_step(steps, coarse)
             else:
                 self.nudged.emit(steps, coarse)
-        event.accept()
+
+    def _finish_trackpad_scroll(self) -> None:
+        self._trackpad_axis.reset()
+        self._trackpad_remainder = 0
+        if self._trackpad_scrubbing:
+            self._trackpad_scrubbing = False
+            self.scrub_finished.emit()
+
+    def hideEvent(self, event) -> None:
+        if sys.platform == "darwin" and relative_drag.owner is self:
+            relative_drag.cancel()
+        self._finish_trackpad_scroll()
+        super().hideEvent(event)
+
+    def _trackpad_scroll(self, event) -> None:
+        phase = event.phase()
+        if phase in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.ScrollEnd):
+            self._finish_trackpad_scroll()
+        if phase in (Qt.ScrollPhase.ScrollEnd, Qt.ScrollPhase.ScrollMomentum):
+            return
+        if self._origin is not None:
+            return
+        motion = self._trackpad_axis.motion(event.pixelDelta())
+        if not motion or not self._trackpad_axis.horizontal:
+            return
+        # Horizontal scrubbing has the same physical direction as a mouse drag.
+        if not event.inverted():
+            motion = -motion
+        self._trackpad_remainder += motion
+        steps = int(self._trackpad_remainder / self.PX_PER_STEP)
+        self._trackpad_remainder -= steps * self.PX_PER_STEP
+        if steps and not self.edit.hasFocus() and not self._trackpad_scrubbing:
+            self._trackpad_scrubbing = True
+            self.scrub_started.emit()
+        self._wheel_steps(steps, event.modifiers())
 
     def _select_on_value(self, obj, event) -> bool:
         """12.25: LMB on the value edits it like a normal text field (drag selects);
@@ -740,6 +922,8 @@ class Timeline(QWidget):
         self._moved = False
         self._last_move = 0.0
         self._pan: tuple[float, float] | None = None   # (press x, view_start at press)
+        self._trackpad_axis = TrackpadAxis()
+        self._trackpad_pan = TrackpadPan(self, self._pan_timeline)
         # Alt+drag: frame-exact scrub, 1 px = 1 frame relative to where Alt went down;
         # after Alt is let go the playhead stays until the mouse moves again (so letting
         # Alt go a moment before the button doesn't lose the frame).
@@ -747,6 +931,8 @@ class Timeline(QWidget):
         self._fine_anchor: tuple[float, float] | None = None   # (x, t) when Alt went down
         self._park_x: float | None = None                       # x when Alt was let go
         self._warp_origin: QPoint | None = None   # 12.19: hidden cursor returns here
+        self._fine_relative_x: float | None = None
+        self._seek_offset = 0.0
         self.frames_mode = False        # T39: ruler in frame numbers
         self.frame_offset = 0           # T47: number of frame 0 (sequence file names)
 
@@ -763,6 +949,7 @@ class Timeline(QWidget):
             self._drag = None
             self._inactive_edge_press = False
         self._trim_hover = None
+        self.stop_trackpad_pan()
         self.update()
 
     def set_position(self, position: float) -> None:
@@ -885,6 +1072,14 @@ class Timeline(QWidget):
         if self.edge_trim and (pos.y() <= self.MINIMAP_H or modifiers & Qt.KeyboardModifier.AltModifier):
             return None
         return self._edge_at(pos.x())
+
+    def sync_fullscreen_cursor(self, pos, modifiers) -> Qt.CursorShape:
+        if self._pan is not None:
+            return Qt.CursorShape.ClosedHandCursor
+        if self._drag is not None:
+            return Qt.CursorShape.ArrowCursor if self._drag == "seek" else Qt.CursorShape.SizeHorCursor
+        self._set_trim_hover(self._hover_edge(pos, modifiers))
+        return self.cursor().shape()
 
     def _set_trim_hover(self, edge: str | None) -> None:
         shape = Qt.CursorShape.SizeHorCursor if edge else Qt.CursorShape.ArrowCursor
@@ -1092,16 +1287,52 @@ class Timeline(QWidget):
     def wheelEvent(self, event) -> None:
         if self.duration <= 0:
             return
+        if is_macos_trackpad_scroll(event):
+            self._trackpad_scroll(event)
+            event.accept()
+            return
         dx, dy = event.angleDelta().x(), event.angleDelta().y()
         if dy:
-            x = event.position().x()
-            anchor = self._t(x)
-            span = self._span() / (self.ZOOM_STEP ** (dy / 120))
-            span = max(self._min_span(), min(self.duration, span))
-            self._set_view(anchor - (x - self._track_left()) / self._track_span() * span, span)
+            self._zoom_at(event.position().x(), dy / 120)
         elif dx:   # horizontal wheel / trackpad → pan
             self._set_view(self.view_start - dx / 120 * self._span() * 0.1, self._span())
         event.accept()
+
+    def _zoom_at(self, x: float, steps: float) -> None:
+        anchor = self._t(x)
+        span = self._span() / (self.ZOOM_STEP ** steps)
+        span = max(self._min_span(), min(self.duration, span))
+        self._set_view(anchor - (x - self._track_left()) / self._track_span() * span, span)
+
+    def _trackpad_scroll(self, event) -> None:
+        phase = event.phase()
+        if phase == Qt.ScrollPhase.ScrollBegin:
+            self.stop_trackpad_pan()
+        if phase == Qt.ScrollPhase.ScrollEnd:
+            self._trackpad_axis.reset()
+            self._trackpad_pan.release()
+            return
+        if self._drag or self._pan is not None or event.buttons():
+            return
+        if phase == Qt.ScrollPhase.ScrollMomentum:
+            self._trackpad_pan.coast(QPointF(event.pixelDelta().x(), 0))
+            return
+        motion = self._trackpad_axis.motion(event.pixelDelta())
+        if not motion:
+            return
+        if self._trackpad_axis.horizontal:
+            self._trackpad_pan.drag(QPointF(motion, 0))
+        else:
+            self._zoom_at(event.position().x(), motion / 40)
+
+    def _pan_timeline(self, delta: QPointF) -> bool:
+        start, span = self.view_start, self._span()
+        self._set_view(start - delta.x() / self._track_span() * span, span)
+        return self.view_start != start
+
+    def stop_trackpad_pan(self) -> None:
+        self._trackpad_axis.reset()
+        self._trackpad_pan.stop()
 
     # --- mouse
     def mousePressEvent(self, event) -> None:
@@ -1117,6 +1348,7 @@ class Timeline(QWidget):
         self._press_x = x
         self._moved = False
         self.fine, self._fine_anchor, self._park_x = False, None, None
+        self._seek_offset = 0.0
         if (event.modifiers() & Qt.KeyboardModifier.ControlModifier and self.trim_enabled
                 and self.trim_out > self.trim_in and (not self.edge_trim or self.trim_editable)):
             # T51: Ctrl+Drag anywhere moves the Trim range as a whole (a click does nothing)
@@ -1162,9 +1394,11 @@ class Timeline(QWidget):
             self._begin_fine(event)
         elif not alt and self._fine_anchor is not None:
             self._fine_anchor = None
-            x = self._end_fine()             # the cursor comes back at the playhead
+            x = self._end_fine(x)
             self._park_x = x
         self.fine = alt
+        if self._fine_relative_x is not None:
+            return                         # the native event already delivered the delta
         if self._fine_anchor is not None and self._warp_origin is not None:
             x = self._fine_move()
         if self._park_x is not None:
@@ -1190,7 +1424,7 @@ class Timeline(QWidget):
         if not self._drag or event.button() != Qt.MouseButton.LeftButton:
             return
         if self._fine_anchor is not None:
-            self._end_fine()
+            self._end_fine(event.position().x())
         x = event.position().x()
         if self._moved or (self._inactive_edge_press and abs(x - self._press_x) >= self.DRAG_START):
             if self._fine_anchor is not None or self._park_x is not None:
@@ -1211,12 +1445,30 @@ class Timeline(QWidget):
         self.fine, self._fine_anchor, self._park_x = False, None, None
         self._last_move = 0.0
 
-    # --- 12.19: Alt scrub is endless like the fields — the cursor hides and is put back
+    # --- Alt scrub uses foreground relative motion on macOS and recentering elsewhere.
     def _begin_fine(self, event) -> None:
         if _is_pen(event):
             return
+        if sys.platform == "darwin":
+            if relative_drag.begin(self, self._fine_native_move, self._cancel_fine):
+                self._fine_relative_x = self._fine_anchor[0]
+                QApplication.setOverrideCursor(Qt.CursorShape.BlankCursor)
+            return
         self._warp_origin = event.globalPosition().toPoint()
         QApplication.setOverrideCursor(Qt.CursorShape.BlankCursor)
+
+    def _fine_native_move(self, delta: float) -> None:
+        if not QApplication.queryKeyboardModifiers() & Qt.KeyboardModifier.AltModifier:
+            return
+        self._fine_relative_x += delta
+        self._apply(self._fine_relative_x, final=False)
+
+    def _cancel_fine(self) -> None:
+        self._end_fine()
+        self.fine, self._fine_anchor, self._park_x = False, None, None
+        self._drag = None
+        self._last_move = 0.0
+        self.seek_requested.emit(self.position, True)
 
     def _fine_move(self) -> float:
         """x from the real cursor (queued events may predate a warp); far from the
@@ -1231,8 +1483,16 @@ class Timeline(QWidget):
             x = back
         return x
 
-    def _end_fine(self) -> float:
-        """Show the cursor again — at the playhead, so a plain drag goes on from there."""
+    def _end_fine(self, pointer_x: float = 0.0) -> float:
+        """Restore the cursor and keep a continued drag anchored at the playhead."""
+        if sys.platform == "darwin":
+            if self._fine_relative_x is not None:
+                relative_drag.end(self)
+                self._fine_relative_x = None
+                QApplication.restoreOverrideCursor()
+            # Keep a plain drag anchored at the playhead without moving the pointer.
+            self._seek_offset = self._x(self.position) - pointer_x
+            return pointer_x
         if self._warp_origin is None:
             return float(self.mapFromGlobal(QCursor.pos()).x())
         self._warp_origin = None
@@ -1252,6 +1512,8 @@ class Timeline(QWidget):
             anchor_x, anchor_t = self._fine_anchor
             t = anchor_t + round(x - anchor_x) * self.frame_duration
             t = max(0.0, min(self.duration, t))
+        elif self._drag == "seek":
+            t = self._t(x + self._seek_offset)
         else:
             t = self._t(x - self._trim_grab_offset)
         if self._drag == "seek":
@@ -1489,6 +1751,13 @@ class Toast(QFrame):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
         self.hide()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        from .video_backend import USE_IOSURFACE
+        if USE_IOSURFACE:
+            from .mac_fullscreen import clip_pill_layer
+            clip_pill_layer(self, self.height() / 2)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:

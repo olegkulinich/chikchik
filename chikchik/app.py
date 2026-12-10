@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from . import gl_warm  # noqa: I001 — E2 (A): before PySide6, so the warm-up overlaps the imports
-from .video_backend import USE_D3D11
+from .video_backend import USE_D3D11, USE_IOSURFACE
 
 # E4: desktop OpenGL straight away — skips Qt's GPU blacklist probe (bench: native window
 # −6 ms, window −10…−20 ms). Set QT_OPENGL=angle / software by hand to override.
@@ -104,6 +104,9 @@ def main() -> int:
         QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
     app = QApplication(sys.argv)
+    if sys.platform == "darwin":
+        from .mac_relative_drag import install
+        install(app)
     app.setApplicationName("ChikChik")
     app.setOrganizationName("ChikChik")
     app.setApplicationVersion(VERSION)
@@ -145,11 +148,11 @@ def main() -> int:
         window = MainWindow(preload=preload, probe=probe)
         startup_log.mark("MainWindow created")
     except Exception as exc:
-        QMessageBox.critical(
-            None, "ChikChik! — startup error",
-            f"{exc}\n\nPut mpv-2.dll (or libmpv-2.dll) next to app.py, "
-            "or reinstall ChikChik!.\nPython and the DLL must both be 64-bit.",
-        )
+        detail = str(exc)
+        if sys.platform == "win32":
+            detail += ("\n\nPut mpv-2.dll (or libmpv-2.dll) next to app.py, "
+                       "or reinstall ChikChik!.\nPython and the DLL must both be 64-bit.")
+        QMessageBox.critical(None, "ChikChik! — startup error", detail)
         return 1
 
     # T38: show the window only after its first frame is drawn (no light flash).
@@ -197,6 +200,8 @@ def main() -> int:
 
             window.video.surface_ready.connect(finish_native_trace, Qt.QueuedConnection)
             window.video._seek_done.connect(finish_native_trace, Qt.QueuedConnection)
+    elif USE_IOSURFACE:
+        QTimer.singleShot(0, window, lambda: uncloak("IOSurface window shown"))
     else:
         window.video.frameSwapped.connect(lambda: uncloak())
     QTimer.singleShot(1000, uncloak_timer)    # safety net if no frame arrives

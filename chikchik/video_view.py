@@ -3,24 +3,31 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QCursor, QOpenGLContext, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication
-from .video_backend import USE_D3D11
+from .video_backend import USE_D3D11, USE_IOSURFACE
 
 if USE_D3D11:
     from .d3d11_view import D3D11Surface as VideoSurface
+elif USE_IOSURFACE:
+    from .mac_iosurface import IOSurface as VideoSurface
 else:
     from PySide6.QtOpenGLWidgets import QOpenGLWidget as VideoSurface
 
+from . import mac_fs_trace as fs_trace
 from . import perf_log
 from . import startup_log
 from . import theme
-from .widgets import _is_pen
+from .widgets import TrackpadAxis, TrackpadPan, _is_pen, is_macos_trackpad_scroll
+
+if sys.platform == "darwin":
+    from .mac_relative_drag import TOUCH_SUBTYPE, primary_press_subtype, relative_drag
 
 
 def _gl_renderer() -> str:
@@ -45,8 +52,9 @@ class VideoView(VideoSurface):
     crop_changing = Signal(QRect)      # D: the rect while it is dragged (fields follow, no history)
     crop_edit_finished = Signal()
     inactive_crop_edge_clicked = Signal()
+    crop_drag_updated = Signal()
     scrub_started = Signal()           # T100: drag on the video with Crop off
-    scrub_moved = Signal(int)          # frames from where the scrub started
+    scrub_moved = Signal(int, bool)     # relative steps, coarse when Shift is held on a swipe
     scrub_finished = Signal()
     menu_requested = Signal(QPoint)    # global position
     fullscreen_requested = Signal()
@@ -195,7 +203,6 @@ class VideoView(VideoSurface):
         self._scrubbing = False
         self._scrub_acc = 0.0
         self._scrub_last_x = 0.0
-        self._scrub_frames = 0
         self._scrub_mode = False
         self._light = False
         self._stepping_until = 0.0
@@ -206,11 +213,33 @@ class VideoView(VideoSurface):
         self._actual = False             # set by Ctrl+1: ordinary window resizes keep 100%
         self._resize_scale_ratio: float | None = None
         self._pan: QPointF | None = None
+        self._trackpad_pan = TrackpadPan(self, self._pan_view)
+        self._trackpad_axis = TrackpadAxis()
+        self._trackpad_action: str | None = None
+        self._trackpad_scrubbing = False
         self._sent_zoom: tuple | None = None
         try:
             self._upscale = str(self.player["scale"])   # restored at ≤ 100%
         except Exception:
             self._upscale = "bilinear"
+
+        if USE_IOSURFACE:
+            try:
+                self.attach_layer(self.player)
+            except Exception:
+                self.player.terminate()
+                raise
+
+    def paintEvent(self, event) -> None:
+        if not USE_IOSURFACE:
+            super().paintEvent(event)
+            return
+        self.sync_layer_geometry(repaint_crop=True)
+        if not self.has_video:
+            with QPainter(self) as painter:
+                painter.fillRect(self.rect(), QColor(self.empty_background))
+                painter.setPen(QColor(theme.DIM))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_text)
 
     DRAG_THRESHOLD = 5      # px before a press becomes a crop drag
     EDIT_THRESHOLD = 2      # px before a press on the frame / with Ctrl moves or resizes it
@@ -251,7 +280,12 @@ class VideoView(VideoSurface):
         if perf_log.resume.enabled:
             self.frameSwapped.connect(self._resume_swapped)
 
+        if fs_trace.TRACE:
+            fs_trace.mark("qt.gl.swap_interval", self.context().format().swapInterval())
+            self.frameSwapped.connect(self._trace_frame_swapped)
+
     def _on_render_update(self) -> None:                 # mpv thread: a new frame is ready
+        fs_trace.mark("mpv.update")
         if self._resume_t0 is not None and self._resume_stage == "unpaused":
             self._resume_step("mpv frame ready", "frame")
         self._frame_ready.emit()
@@ -289,7 +323,18 @@ class VideoView(VideoSurface):
     _startup_restart = False        # T55a: mpv reported playback-restart (a frame is ready)
     _startup_video_painted = False
 
+    _fs_paint_id = 0
+
+    def resizeGL(self, w, h) -> None:
+        fs_trace.mark("qt.resizeGL", w, h, self.defaultFramebufferObject())
+
+    def _trace_frame_swapped(self):
+        fs_trace.mark("qt.swap", self._fs_paint_id)
+
     def paintGL(self) -> None:
+        if fs_trace.TRACE:
+            self._fs_paint_id += 1
+            fs_trace.mark("qt.paint.begin", self._fs_paint_id, self.defaultFramebufferObject())
         if startup_log.ENABLED:
             startup_log.mark("first paintGL", once=True)
             if self._startup_restart and not self._startup_video_painted:
@@ -311,6 +356,9 @@ class VideoView(VideoSurface):
                     "fbo": self.defaultFramebufferObject(),
                 },
             )
+            if fs_trace.TRACE:
+                fs_trace.mark("mpv.render", self._fs_paint_id,
+                              round((time.perf_counter() - started) * 1000, 2))
             painter.endNativePainting()
             if self._resume_t0 is not None and self._resume_stage == "frame":
                 self._resume_step("painted", "painted")
@@ -322,22 +370,38 @@ class VideoView(VideoSurface):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_text)
         elif self.crop_overlay_visible():
             self._paint_crop(painter)
+        if fs_trace.TRACE:
+            counter_x = 104 if fs_trace.EXP4 else 8
+            painter.fillRect(counter_x, 8, 140, 33, QColor("black"))
+            painter.setPen(QColor("white"))
+            painter.drawText(counter_x + 7, 31, f"GL {self._fs_paint_id:07d}")
+            # High-contrast synchronization and ID cells for lossless frame matching after capture.
+            painter.fillRect(counter_x, 45, 16, 12, QColor("magenta"))
+            for bit in range(16):
+                color = "white" if self._fs_paint_id & (1 << bit) else "black"
+                painter.fillRect(counter_x + 16 + bit * 8, 45, 8, 12, QColor(color))
+            painter.fillRect(counter_x + 144, 45, 16, 12, QColor("cyan"))
         painter.end()
+        if fs_trace.TRACE:
+            paint_id = self._fs_paint_id
+            fs_trace.mark("qt.paint.end", paint_id)
+            if time.perf_counter() < fs_trace.loop_probe_until:
+                QTimer.singleShot(0, self, lambda: fs_trace.mark("loop.free", paint_id))
 
     def crop_overlay_visible(self) -> bool:
         return (self.crop_enabled or self._draft is not None or self._crop_hover
                 or (self.edge_crop and self._crop_emphasis() > 0))
-
-    def crop_drag_geometry(self) -> tuple[QPointF, QRectF] | None:
-        if self._draft is None:
-            return None
-        return self._last_pointer_pos, self.frame_to_view(self._draft)
 
     def _set_crop_alpha(self, alpha: float) -> None:
         self._crop_alpha = alpha
         if alpha == 0:
             self._crop_fading_rect = QRect()
         self.update()
+
+    def crop_drag_geometry(self) -> tuple[QPointF, QRectF] | None:
+        if self._draft is None:
+            return None
+        return self._last_pointer_pos, self.frame_to_view(self._draft)
 
     def _fade_crop(self, visible: bool) -> None:
         target = float(visible)
@@ -540,6 +604,8 @@ class VideoView(VideoSurface):
             self._command("set", "video-pan-x", f"{pan_x:.6f}")
             self._command("set", "video-pan-y", f"{pan_y:.6f}")
             self._command("set", "scale", scaler)
+        if USE_IOSURFACE:
+            self.sync_layer_geometry()
         self.update()
 
     def _set_zoom(self, scale: float | None, anchor: QPointF | None = None) -> None:
@@ -571,7 +637,7 @@ class VideoView(VideoSurface):
         self._set_zoom(1.0)
         self._actual = self.has_video
 
-    def zoom_by(self, steps: float, anchor: QPointF) -> None:
+    def zoom_by(self, steps: float, anchor: QPointF, *, snap_to_actual: bool = True) -> None:
         """Wheel: 20a — zooming out stops at fit; below fit (after Ctrl+1) it jumps to fit."""
         fit = self.fit_scale()
         current = self.zoom_scale()
@@ -579,7 +645,7 @@ class VideoView(VideoSurface):
             self._set_zoom(None)
             return
         target = min(self.MAX_SCALE, current * self.ZOOM_STEP ** steps)
-        if steps > 0 and current < 1.0 < target:
+        if snap_to_actual and steps > 0 and current < 1.0 < target:
             target = 1.0
         self._actual = False
         if steps < 0 and target <= fit * 1.0001:
@@ -606,6 +672,7 @@ class VideoView(VideoSurface):
         return QRect(left, top, max(1, right - left), max(1, bottom - top))
 
     def reset_zoom(self) -> None:
+        self.stop_trackpad_pan()
         self._scale = None
         self._actual = False
         self._pan = None
@@ -620,12 +687,16 @@ class VideoView(VideoSurface):
     @contextmanager
     def canvas_transition(self):
         """Update renderer geometry once the new window layout is in place."""
-        self._changing_canvas = True
-        try:
+        if self._changing_canvas:
             yield
-        finally:
-            self._changing_canvas = False
-            self._resize_zoom()
+            return
+        with self.layer_transition() if USE_IOSURFACE else nullcontext():
+            self._changing_canvas = True
+            try:
+                yield
+            finally:
+                self._changing_canvas = False
+                self._resize_zoom()
 
     def begin_proportional_resize(self) -> None:
         if self._scale is not None:
@@ -743,7 +814,7 @@ class VideoView(VideoSurface):
         self._set("alpha", "blend-tiles")    # mpv ≤ 0.37
         self._set("background", "tiles")     # mpv ≥ 0.38
         self._set("pause", not autoplay)
-        if USE_D3D11 or self._render is not None:
+        if USE_D3D11 or USE_IOSURFACE or self._render is not None:
             self._send_preload()
 
     _preload_waiting = False
@@ -1125,6 +1196,10 @@ class VideoView(VideoSurface):
         self._command("frame-back-step" if backward else "frame-step")
 
     def shutdown(self) -> None:
+        if USE_IOSURFACE:
+            self.close_layer()
+            self.player.terminate()
+            return
         if USE_D3D11:
             self._closing = True
             self.finish_fullscreen_transition()
@@ -1170,6 +1245,8 @@ class VideoView(VideoSurface):
             elif not enabled:
                 self._fade_crop(False)
         self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
+        if USE_IOSURFACE:
+            self.sync_layer_cursor()
         self.update()
 
     def set_crop(self, rect: QRect) -> None:
@@ -1240,6 +1317,8 @@ class VideoView(VideoSurface):
             shape = self.cursor_at(pos, modifiers)
             if self.cursor().shape() != shape:
                 self.setCursor(shape)
+            if USE_IOSURFACE:
+                self.sync_layer_cursor()
             if self.edge_crop and shape in self._ZONE_CURSORS.values():
                 self._crop_hover_pos = QPointF(pos)
                 if not self._crop_hover and not self._crop_hover_timer.isActive():
@@ -1267,6 +1346,31 @@ class VideoView(VideoSurface):
         if not self._crop_intro.isActive() and self._gesture != "resize":
             self._fade_crop(False)
 
+    def sync_layer_pointer(self, global_pos, over_canvas: bool, *, primary_down: bool,
+                           middle_down: bool) -> None:
+        # Qt can miss canvas moves or the release while Cocoa still tracks the pointer.
+        pos = QPointF(self.mapFromGlobal(global_pos))
+        if not middle_down:
+            self._pan = None
+        if self._press is not None:
+            if not primary_down:
+                if fs_trace.TRACE:
+                    print("canvas.pointer recovered release", self._gesture, flush=True)
+                self.release_at(pos)
+            elif not self._press_pen and self._pan is None and pos != self._last_pointer_pos:
+                self.move_to(pos)
+        if primary_down or middle_down or not (self.edge_crop and self.crop_editable):
+            return
+        if over_canvas:
+            # A modifier can be released without a mouse move or a Qt key event.
+            # Read the platform's current state to clear the move cursor on Cmd release.
+            self.hover_at(pos, QApplication.queryKeyboardModifiers())
+        elif self._crop_hover or self._crop_hover_timer.isActive() or self.testAttribute(
+                Qt.WidgetAttribute.WA_SetCursor):
+            self._clear_crop_hover()
+            self.unsetCursor()
+            self.clear_layer_cursor()
+
     def enterEvent(self, event) -> None:
         super().enterEvent(event)
         self.hover_at(event.position(), QApplication.keyboardModifiers())
@@ -1275,11 +1379,19 @@ class VideoView(VideoSurface):
         self._clear_crop_hover()
         if self._press is None and self._pan is None:
             self.unsetCursor()
+        if USE_IOSURFACE:
+            self.clear_layer_cursor()
         super().leaveEvent(event)
 
-    # A press anywhere — in the black bars or (forwarded by the window) in the
-    # margin around the view — starts a gesture; a drawn frame's start point is
-    # clamped to the frame, so a frame from the very edge is easy to draw.
+    def can_drag_window(self, event) -> bool:
+        subtype = primary_press_subtype()
+        print(f"canvas primary press: AppKit subtype={subtype}", flush=True)
+        return (subtype == TOUCH_SUBTYPE
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and not _is_pen(event)
+                and not (self.has_video and self.crop_enabled and self.crop_editable)
+                and self._zone_at(event.position()) is None)
+
     def press_at(self, pos: QPointF, event=None) -> None:
         # Crop starts in the frame, black bars or the forwarded margin.
         if not self.has_video:
@@ -1289,25 +1401,33 @@ class VideoView(VideoSurface):
         self._pan = None
         self._last_press_scrubbed = False
         modifiers = event.modifiers() if event is not None else Qt.KeyboardModifier.NoModifier
+        pen = event is not None and _is_pen(event)
+        mac_pointer = sys.platform == "darwin" and not pen
+        option_scrub = mac_pointer and bool(modifiers & Qt.KeyboardModifier.AltModifier)
+        zone = self._zone_at(pos)
+        crop_edit = self.crop_enabled and self.crop_editable
+        if (mac_pointer and not (option_scrub or zone or crop_edit)
+                and primary_press_subtype() == TOUCH_SUBTYPE):
+            return
         self._press = QPointF(pos)
         self._last_pointer_pos = self._press
         self._press_frame = self.view_to_frame(pos)
         self._press_raw = self._view_to_frame_raw(pos)
         self._press_global = (event.globalPosition().toPoint() if event is not None
                               else self.mapToGlobal(pos.toPoint()))
-        self._press_pen = event is not None and _is_pen(event)
+        self._press_pen = pen
         self._draft = None
         self._rect0 = QRectF(self._crop_bounds())
-        zone = self._zone_at(pos)
-        if (self.crop_enabled and self.crop_editable
-                and modifiers & Qt.KeyboardModifier.ControlModifier and not self.crop.isNull()):
+        if option_scrub:
+            self._gesture = "scrub"
+        elif (crop_edit and modifiers & Qt.KeyboardModifier.ControlModifier
+                and not self.crop.isNull()):
             self._gesture = "move"                                   # T51
         elif zone:
             self._gesture = "resize"
             self._edges = zone
-        elif not self.crop_enabled or not self.crop_editable:
+        elif not crop_edit:
             self._gesture = "scrub"
-            self._scrubbing = False
         else:
             self._gesture = "draw"                                  # D1.1
         self._clear_crop_hover()
@@ -1323,7 +1443,7 @@ class VideoView(VideoSurface):
         self._last_pointer_pos = pos
         gesture = self._gesture
         if gesture == "scrub":
-            self._scrub_move(pos, event)
+            self._scrub_move(pos)
             return
         threshold = self.DRAG_THRESHOLD if gesture == "draw" else self.EDIT_THRESHOLD
         if self._draft is None and (pos - self._press).manhattanLength() < threshold:
@@ -1338,13 +1458,14 @@ class VideoView(VideoSurface):
         if gesture != "draw" or (self._draft.width() >= self.MIN_CROP
                                  and self._draft.height() >= self.MIN_CROP):
             self.crop_changing.emit(QRect(self._draft))
+        self.crop_drag_updated.emit()
         self.update()
 
-    def release_at(self, pos: QPointF, event=None) -> None:
+    def release_at(self, pos: QPointF, event=None, *, recovered=False) -> None:
         if self._press is None:
             return
         inactive_resize = self.edge_crop and not self.crop_enabled and self._gesture == "resize"
-        released = event is None or event.button() == Qt.MouseButton.LeftButton
+        released = not recovered and (event is None or event.button() == Qt.MouseButton.LeftButton)
         if (self._draft is not None or (inactive_resize and released)) and pos != self._last_pointer_pos:
             self.move_to(pos, event)
         gesture, draft = self._gesture, self._draft
@@ -1365,6 +1486,7 @@ class VideoView(VideoSurface):
         self._gesture = None
         if draft is not None:
             self.crop_edit_finished.emit()
+            self.crop_drag_updated.emit()
         elif inactive_resize and released:
             self.inactive_crop_edge_clicked.emit()
         self.update()
@@ -1376,13 +1498,17 @@ class VideoView(VideoSurface):
         else:
             self._clear_crop_hover()
             self.unsetCursor()
+            if USE_IOSURFACE:
+                self.clear_layer_cursor()
 
     def finish_pointer_drag(self) -> None:
         if self._press is None:
             return
-        self.release_at(self._last_pointer_pos)
+        self.release_at(self._last_pointer_pos, recovered=True)
         self._clear_crop_hover()
         self.unsetCursor()
+        if USE_IOSURFACE:
+            self.clear_layer_cursor()
 
     # --- T51: move the rect by the same picture px, stops at the frame edge
     def _moved(self, raw: QPointF) -> QRect:
@@ -1448,39 +1574,51 @@ class VideoView(VideoSurface):
         rect.moveTop(max(0, min(rect.top(), fh - rect.height())))
         return rect
 
-    # --- T100: endless frame scrub, like Alt+Drag on the timeline / the fields
-    def _scrub_move(self, pos: QPointF, event) -> None:
-        pen = self._press_pen
+    # --- T100: relative frame scrub
+    def _scrub_move(self, pos: QPointF) -> None:
+        warp_cursor = sys.platform != "darwin" and not self._press_pen
+        # Use the pointer position only when there is no native relative capture.
+        x = float(QCursor.pos().x()) if warp_cursor else pos.x()
         if not self._scrubbing:
             if abs(pos.x() - self._press.x()) < self.SCRUB_START:
                 return
             self._scrubbing = True
-            self._scrub_acc = 0.0
-            self._scrub_frames = 0
-            self._scrub_last_x = (event.globalPosition().x() if pen and event is not None
-                                  else float(QCursor.pos().x()))
+            self._scrub_last_x = x
+            locked = (sys.platform == "darwin" and not self._press_pen
+                      and relative_drag.begin(self, self._scrub_delta, self._cancel_relative_scrub))
             QApplication.setOverrideCursor(
-                Qt.CursorShape.SizeHorCursor if pen else Qt.CursorShape.BlankCursor)
-            self.scrub_started.emit()
+                Qt.CursorShape.BlankCursor if warp_cursor or locked else Qt.CursorShape.SizeHorCursor)
+            self._start_frame_scrub()
             return
-        # the real cursor: queued events may predate a warp (as in the fields)
-        x = event.globalPosition().x() if pen and event is not None else float(QCursor.pos().x())
-        self._scrub_acc += x - self._scrub_last_x
+        if sys.platform == "darwin" and relative_drag.owner is self:
+            return
+        self._scrub_delta(x - self._scrub_last_x)
         self._scrub_last_x = x
+        if warp_cursor and abs(x - self._press_global.x()) > self.WARP:
+            QCursor.setPos(self._press_global)
+            self._scrub_last_x = float(self._press_global.x())
+
+    def _start_frame_scrub(self) -> None:
+        self._scrub_acc = 0.0
+        self.scrub_started.emit()
+
+    def _scrub_delta(self, distance: float, coarse: bool = False) -> None:
+        self._scrub_acc += distance
         steps = int(self._scrub_acc / self.SCRUB_PX)
         if steps:
             self._scrub_acc -= steps * self.SCRUB_PX
-            self._scrub_frames += steps
-            self.scrub_moved.emit(self._scrub_frames)
-        if not pen and abs(QCursor.pos().x() - self._press_global.x()) > self.WARP:
-            QCursor.setPos(self._press_global)
-            self._scrub_last_x = float(self._press_global.x())
+            self.scrub_moved.emit(steps, coarse)
+
+    def _cancel_relative_scrub(self) -> None:
+        self.release_at(self._last_pointer_pos)
 
     def _scrub_end(self) -> None:
         if not self._scrubbing:
             return
         self._scrubbing = False
-        if not self._press_pen:
+        if sys.platform == "darwin":
+            relative_drag.end(self)
+        elif not self._press_pen:
             QCursor.setPos(self._press_global)       # the cursor reappears where it was pressed
         QApplication.restoreOverrideCursor()
         self.scrub_finished.emit()
@@ -1498,11 +1636,7 @@ class VideoView(VideoSurface):
             self._pan = None
             self.unsetCursor()
         if self._pan is not None:
-            if self._scale is not None:
-                delta = event.position() - self._pan
-                k = self._scale / self.devicePixelRatioF()
-                self._center -= QPointF(delta.x() / k, delta.y() / k)
-                self._apply_zoom()
+            self._pan_view(event.position() - self._pan)
             self._pan = event.position()
             return
         pos = event.position()
@@ -1513,11 +1647,16 @@ class VideoView(VideoSurface):
 
     def mouseDoubleClickEvent(self, event) -> None:
         pos = event.position()
+        crop_fullscreen = ((USE_IOSURFACE or (USE_D3D11 and self.live_fullscreen_enabled
+                                              and self.composition is not None))
+                           and self.is_fit())
         if (self.fullscreen_on_double_click and self.has_video
-                and (not self.crop_enabled or USE_D3D11)
+                and (not self.crop_enabled or crop_fullscreen)
                 and event.button() == Qt.MouseButton.LeftButton
                 and event.modifiers() == Qt.KeyboardModifier.NoModifier
-                and self._press is None and self._pan is None and not self._last_press_scrubbed
+                and self._press is None and self._pan is None
+                and (not self._last_press_scrubbed or (
+                    sys.platform == "darwin" and primary_press_subtype() == TOUCH_SUBTYPE))
                 and self._zone_at(pos) is None and self.video_rect().contains(pos)):
             event.accept()
             self.fullscreen_requested.emit()
@@ -1532,20 +1671,92 @@ class VideoView(VideoSurface):
             self.set_crop_enabled(self.crop_enabled)     # restores the cursor
             self.hover_at(event.position(), event.modifiers())
 
+    def _pan_view(self, delta: QPointF) -> bool:
+        if self._scale is None or delta.isNull():
+            return False
+        before = QPointF(self._center)
+        k = self._scale / self.devicePixelRatioF()
+        self._center -= delta / k
+        self._apply_zoom()
+        return self._center != before
+
+    def event(self, event) -> bool:
+        if (sys.platform == "darwin" and event.type() == QEvent.Type.NativeGesture
+                and event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture):
+            factor = 1.0 + event.value()
+            if (self.has_video and self._press is None and self._pan is None
+                    and not event.buttons() and factor > 0 and factor != 1.0):
+                self.zoom_by(math.log(factor, self.ZOOM_STEP), event.position(),
+                             snap_to_actual=False)
+                self.zoomed.emit()
+            event.accept()
+            return True
+        return super().event(event)
+
     def wheelEvent(self, event) -> None:
         """T20: wheel = zoom around the cursor; horizontal wheel = pan."""
         if not self.has_video:
             return
+        if is_macos_trackpad_scroll(event):
+            self._scroll_trackpad(event)
+            event.accept()
+            return
         delta = event.angleDelta()
         if abs(delta.x()) > abs(delta.y()):
-            if self._scale is not None:
-                k = self._scale / self.devicePixelRatioF()
-                self._center -= QPointF(delta.x() / 120 * 40 / k, 0)
-                self._apply_zoom()
+            self._pan_view(QPointF(delta.x() / 120 * 40, 0))
         elif delta.y():
             self.zoom_by(delta.y() / 120, event.position())
             self.zoomed.emit()
         event.accept()
+
+    def stop_trackpad_pan(self) -> None:
+        self._trackpad_pan.stop()
+
+    def finish_trackpad_swipe(self) -> None:
+        self._trackpad_action = None
+        self._trackpad_axis.reset()
+        if self._trackpad_scrubbing:
+            self._trackpad_scrubbing = False
+            self.scrub_finished.emit()
+
+    def _scroll_trackpad(self, event) -> None:
+        phase, delta = event.phase(), event.pixelDelta()
+        if phase == Qt.ScrollPhase.ScrollBegin:
+            self.finish_trackpad_swipe()
+        elif phase == Qt.ScrollPhase.ScrollEnd:
+            self.finish_trackpad_swipe()
+            self._trackpad_pan.release()
+            return
+        if self._press is not None or self._pan is not None or event.buttons():
+            return
+        if phase == Qt.ScrollPhase.ScrollMomentum:
+            # Only a real pan arms momentum. An empty Begin at the Cocoa handoff
+            # must leave that pan armed without starting a new scrub.
+            if self._trackpad_action == "scrub":
+                self.finish_trackpad_swipe()
+            else:
+                self._trackpad_pan.coast(QPointF(delta))
+            return
+        if delta.isNull():
+            return
+        if self._trackpad_action is None:
+            self._trackpad_action = "scrub" if self.is_fit() else "pan"
+            if self._trackpad_action == "pan":
+                self._trackpad_pan.begin_pan()
+            else:
+                self.stop_trackpad_pan()
+        if self._trackpad_action == "pan":
+            self._trackpad_pan.drag(QPointF(delta))
+        else:
+            direction = self._trackpad_axis.motion(delta)
+            if not self._trackpad_axis.horizontal or not direction:
+                return
+            if not self._trackpad_scrubbing:
+                self._trackpad_scrubbing = True
+                self._start_frame_scrub()
+            # Keep right = forward regardless of the natural scrolling setting.
+            coarse = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self._scrub_delta(direction if event.inverted() else -direction, coarse)
 
     def contextMenuEvent(self, event) -> None:
         self.menu_requested.emit(event.globalPos())

@@ -538,7 +538,7 @@ GROUPS = (
     ("Edit", ("trim", "trim_in", "trim_out", Twice("Reset Trim", "trim"),
               "crop", Twice("Reset Crop", "crop"),
               "undo", "redo",
-              ("Frames / Timecode", "Click ⌛" if win_frame.ENABLED else "Ctrl+Click ⌛"),
+              ("Frames / Timecode", "Ctrl+Click ⌛"),
               ("Frame-Exact Scrub", "Alt+Drag"),
               ("Scrub Frames", "Drag on Video"),                              # T100
               ("Move Crop / Trim", "Ctrl+Drag"),                              # T51
@@ -639,6 +639,8 @@ class HotkeysPopover(Popover):
             for item in items:
                 if isinstance(item, tuple):                  # reference: not a key
                     title, keys = item
+                    if title == "Frames / Timecode" and parent is not None and parent.time_field.clickable_prefix:
+                        keys = "Click ⌛"
                     label = QLabel(title)
                     grid.addWidget(label, row, label_col)
                     text = "" if isinstance(item, Twice) else keys
