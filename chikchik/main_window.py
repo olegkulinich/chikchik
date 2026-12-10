@@ -814,11 +814,19 @@ class _FloatingTool(_PillPanel):
     EXPANDED_LEFT = 14
     PADDING = 6
 
-    def __init__(self, parent, toggle: QPushButton, fields: FieldGroup):
+    def __init__(self, parent, toggle: QPushButton, fields: FieldGroup, summary: tuple[Field, ...]):
         super().__init__(parent)
         self.fields = fields
+        layout = fields.layout()
+        self._all_fields = tuple(layout.itemAt(i).widget() for i in range(layout.count()))
+        self._summary_fields = summary
         self.name = QLabel(toggle.text())
+        self.compact = _PillPanel(parent)
         self.expand = button(toggle.text())
+        compact_layout = QHBoxLayout(self.compact)
+        compact_layout.setContentsMargins(self.PADDING, self.PADDING, self.PADDING, self.PADDING)
+        compact_layout.addWidget(self.expand, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.compact.hide()
         self.clear = _ClearButton(f"Clear {toggle.text()}")
         self.clear.clicked.connect(toggle.toggle)
         row = QHBoxLayout(self)
@@ -826,27 +834,34 @@ class _FloatingTool(_PillPanel):
         row.setSpacing(0)
         row.addWidget(self.name, 0, Qt.AlignmentFlag.AlignVCenter)
         self.name.setContentsMargins(0, 0, 6, 0)
-        for widget in (self.fields, self.expand, self.clear):
+        for widget in (self.fields, self.clear):
             row.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
         self.name.setFixedHeight(theme.H)
-        self.expanded = True
-        self.expand.hide()
+        self.presentation = "full"
         self.hide()
 
-    def width_for(self, expanded: bool) -> int:
-        content = self.fields if expanded else self.expand
-        name_width = self.name.sizeHint().width() + self.layout().spacing() if expanded else 0
-        margins = self.layout().contentsMargins()
-        left = self.EXPANDED_LEFT if expanded else self.PADDING
-        return name_width + content.sizeHint().width() + self.clear.width() + left + margins.right()
+    def width_for(self, presentation: str) -> int:
+        if presentation == "compact":
+            return self.expand.sizeHint().width() + 2 * self.PADDING
+        fields = self._summary_fields if presentation == "summary" else self._all_fields
+        fields_width = sum(field.minimumWidth() for field in fields)
+        fields_width += self.fields.layout().spacing() * (len(fields) - 1)
+        return (self.EXPANDED_LEFT + self.name.sizeHint().width() + fields_width
+                + self.clear.width() + self.PADDING)
 
-    def set_expanded(self, expanded: bool) -> None:
-        self.expanded = expanded
-        left = self.EXPANDED_LEFT if expanded else self.PADDING
-        self.layout().setContentsMargins(left, self.PADDING, self.PADDING, self.PADDING)
-        self.name.setVisible(expanded)
-        self.fields.setVisible(expanded)
-        self.expand.setVisible(not expanded)
+    def set_presentation(self, presentation: str) -> None:
+        if self.presentation == presentation:
+            return
+        self.presentation = presentation
+        visible_fields = self._summary_fields if presentation == "summary" else self._all_fields
+        for field in self._all_fields:
+            field.setVisible(field in visible_fields)
+        segments = ("single",) if len(visible_fields) == 1 else (
+            "first", *("mid",) * (len(visible_fields) - 2), "last")
+        for field, segment in zip(visible_fields, segments):
+            if field.property("seg") != segment:
+                field.setProperty("seg", segment)
+                theme.repolish(field)
 
 
 class _Central(QWidget):
@@ -931,6 +946,7 @@ class MainWindow(QMainWindow):
         self._clip_hide_ui = self._v2_layout and win_frame.ENABLED
         self._canvas_region = None
         self._native_size_move = False
+        self._native_resizing = False
         self._windows_caption = self._v2_layout and win_frame.ENABLED
         self._expanded_caption = (self._v2_layout and sys.platform == "darwin"
                                   and hasattr(Qt.WindowType, "ExpandedClientAreaHint"))
@@ -976,7 +992,8 @@ class MainWindow(QMainWindow):
         self._set_media_title()
         self.setWindowIcon(theme.app_icon())
         self.setAcceptDrops(True)
-        self.setMinimumHeight(420)  # min width comes from the bottom row (~960 px)
+        if not self._v2_layout:
+            self.setMinimumHeight(self.MIN_HEIGHT["normal"])
         # T22 fullscreen: panels float over the video and show on hover
         self._mpv_list: Path | None = None   # T36: mf:// frame list of the open sequence
         self._preload_list: tuple | None = None   # T96: (sequence, frame list) preloaded
@@ -1341,7 +1358,7 @@ class MainWindow(QMainWindow):
             controls = [self.title_strip, self.panels]
             if self._v2_layout:
                 controls += [self._window_title, self._empty_open_button]
-                for panel in (self._export_panel, *self._v2_tools):
+                for panel in self._v2_pills:
                     self.video.watch_control(panel, pill=True)
             for control in controls:
                 self.video.watch_control(control)
@@ -1430,14 +1447,15 @@ class MainWindow(QMainWindow):
             field.layout().setContentsMargins(5, 0, 3, 0)
             field.layout().setSpacing(3)
             field.setFixedWidth(width)
-        for field, width in zip(self.crop_fields.values(), (59, 59, 63, 59)):
+        for field, width in zip(self.crop_fields.values(), (62, 62, 66, 62)):
             field.layout().setContentsMargins(6, 0, 4, 0)
             field.setFixedWidth(width)
         for field in (self.time_field, self.fps_field, self.in_field, self.out_field,
                       self.d_field, *self.crop_fields.values()):
             field.align_text()
-        self._trim_tool = _FloatingTool(self._central, self.trim_button, trim_fields)
-        self._crop_tool = _FloatingTool(self._central, self.crop_button, crop_fields)
+        self._trim_tool = _FloatingTool(self._central, self.trim_button, trim_fields, (self.d_field,))
+        self._crop_tool = _FloatingTool(self._central, self.crop_button, crop_fields,
+                                       (self.crop_fields["W"], self.crop_fields["H"]))
         for toggle, icon in ((self.trim_button, "trim"), (self.crop_button, "crop")):
             toggle.setAccessibleName(toggle.text())
             toggle.setText("")
@@ -1445,19 +1463,29 @@ class MainWindow(QMainWindow):
             toggle.setFixedWidth(30)
             toggle.setIcon(theme.v2_icon(icon, checkable=True))
         self._v2_tools = {self._trim_tool: self.trim_button, self._crop_tool: self.crop_button}
-        self._v2_recent = None
+        self._v2_pills = (self._export_panel, self._trim_tool, self._crop_tool,
+                          self._trim_tool.compact, self._crop_tool.compact)
+        self._v2_open_tool = None
         self._v2_tools_top = None
         for tool, toggle in self._v2_tools.items():
-            tool.expand.clicked.connect(lambda checked=False, t=tool: self._use_v2_tool(t))
-            toggle.toggled.connect(lambda checked, t=tool: self._v2_tool_toggled(t, checked))
-        self._sync_v2_minimum_width()
+            tool.expand.clicked.connect(lambda checked=False, t=tool: self._toggle_v2_tool(t))
+            toggle.toggled.connect(self._place_v2_tools)
+        self._sync_v2_minimum_size()
 
-    def _sync_v2_minimum_width(self) -> None:
-        # Keep enough room for the transport and a useful timeline, including
-        # when a different format or FPS editing widens the export controls.
-        width = max(self.MIN_V2_WIDTH, self.transport_bar.minimumSizeHint().width())
+    def _sync_v2_minimum_size(self) -> None:
+        pills = sum(tool.width_for("compact") for tool in self._v2_tools)
+        pills += self._export_panel.layout().sizeHint().width()
+        pills += self.fps_field.editing_width_reserve()
+        # Two gaps between pills and one margin at each side of the canvas.
+        pills += 4 * theme.HGAP + self._panels_layout.contentsMargins().right()
+        width = max(pills, self.transport_bar.minimumSizeHint().width())
         if width != self.minimumWidth():
             self.setMinimumWidth(width)
+        margins = self._root.contentsMargins()
+        canvas_width = max(self.video.minimumWidth(), width - margins.left() - margins.right())
+        canvas_height = round(canvas_width * 9 / 16)
+        if canvas_height != self.video.minimumHeight():
+            self.video.setMinimumHeight(canvas_height)
 
     def _install_menu_actions(self) -> None:
         handlers = {
@@ -1509,10 +1537,12 @@ class MainWindow(QMainWindow):
             self._place_v2_tools()
         if (self._v2_layout and self._ui_ready and kind == QEvent.Type.LayoutRequest
                 and obj is self.transport_bar):
-            self._sync_v2_minimum_width()
+            self._sync_v2_minimum_size()
         if (self._v2_layout and self._ui_ready and kind == QEvent.Type.LayoutRequest
-                and obj is self._export_panel and self._export_panel.isVisible()):
-            self._place_v2_tools()
+                and obj is self._export_panel):
+            self._sync_v2_minimum_size()
+            if self._export_panel.isVisible():
+                self._place_v2_tools()
         in_window = isinstance(obj, QWidget) and obj.window() is self
         if win_frame.ENABLED and self._ui_ready and in_window and kind in (
                 QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove,
@@ -1632,12 +1662,11 @@ class MainWindow(QMainWindow):
                 field = focused.parentWidget()
                 if obj is not field and not (field is not None and field.isAncestorOf(obj)):
                     focused.clearFocus()        # editingFinished → applied; focus → video
-        if (self._v2_layout and in_window and self._ui_ready
-                and kind in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress, QEvent.Type.Wheel)):
-            for tool in self._v2_tools:
-                if tool.fields.isAncestorOf(obj) or obj is tool.fields:
-                    self._use_v2_tool(tool)
-                    break
+            if self._v2_layout and in_window and self._ui_ready and self._v2_open_tool is not None:
+                tool = self._v2_open_tool
+                if (obj not in (tool, tool.compact)
+                        and not (tool.isAncestorOf(obj) or tool.compact.isAncestorOf(obj))):
+                    self._toggle_v2_tool(tool)
         return False
 
     def _recover_pointer_gestures(self, obj: QWidget, event) -> None:
@@ -1769,7 +1798,9 @@ class MainWindow(QMainWindow):
         self.time_field.setToolTip(key_tip("Current time", "", f"{clock_hint}\nType +10 / -10 to step"))
 
     def _escape(self) -> None:
-        if self._fullscreen:
+        if self._v2_layout and self._v2_open_tool is not None:
+            self._toggle_v2_tool(self._v2_open_tool)
+        elif self._fullscreen:
             self.toggle_fullscreen()
 
     # ============================================================ JKL (T67)
@@ -2364,6 +2395,8 @@ class MainWindow(QMainWindow):
         self.subtitle = None
         self._edge_return = None
         self._crop_drag_preview = False
+        if self._v2_layout:
+            self._v2_open_tool = None
         self.trim_in, self.trim_out = 0.0, info.duration
         self._set_checked(self.trim_button, False)
         self.fps_out = None
@@ -2625,8 +2658,6 @@ class MainWindow(QMainWindow):
             self._set_checked(self.trim_button, True)
             self.trim_in, self.trim_out = self._visible_range()
             self.timeline.set_trim_enabled(True)
-        if self._v2_layout:
-            self._use_v2_tool(self._trim_tool)
 
     def set_in(self, value: float, step: bool = True) -> None:
         if not self._editable():
@@ -2697,8 +2728,6 @@ class MainWindow(QMainWindow):
         the file edge); the picture shows the In frame, release → back (T8)."""
         if not self._editable():
             return
-        if self._v2_layout:
-            self._use_v2_tool(self._trim_tool)
         length = self.trim_out - self.trim_in
         t_in = self._snap(max(0.0, min(self.info.duration - length, t_in)))
         if t_in + length > self.info.duration + 1e-9:
@@ -3156,12 +3185,9 @@ class MainWindow(QMainWindow):
         """D: the fields follow the rect while it is dragged; history on release."""
         if self.info is None or self.worker is not None:
             return
-        if self._v2_layout:
-            if self.crop_button.isChecked():
-                self._use_v2_tool(self._crop_tool)
-            elif not self._crop_drag_preview:
-                self._crop_drag_preview = True
-                self._place_v2_tools()
+        if self._v2_layout and not self.crop_button.isChecked() and not self._crop_drag_preview:
+            self._crop_drag_preview = True
+            self._place_v2_tools()
         values = {"X": rect.x(), "Y": rect.y(), "W": rect.width(), "H": rect.height()}
         for key, field in self.crop_fields.items():
             field.setText(str(values[key]))
@@ -3846,7 +3872,6 @@ class MainWindow(QMainWindow):
 
     # ================================================== UI modes (T27)
     MIN_HEIGHT = {"normal": 420, "minimal": 300, "hidden": 180}
-    MIN_V2_WIDTH = 600
 
     def toggle_minimize_ui(self) -> None:
         """Ctrl+Shift+\\: hide the bottom row (title and timeline stay)."""
@@ -3904,7 +3929,6 @@ class MainWindow(QMainWindow):
         window, panels float over its bottom."""
         mode = self._ui_mode
         overlay = self._fullscreen or mode == "hidden"
-        clipped = self._clip_hide_ui and mode == "hidden" and not self._fullscreen
         reserved_bottom = 0
         title = self._window_title if self._windows_caption and overlay else self.title_strip
         if title is not self._title_reveal.widget:
@@ -3953,10 +3977,10 @@ class MainWindow(QMainWindow):
         if self._clip_hide_ui:
             self._video_gap.changeSize(0, reserved_bottom)
         if not self._fullscreen:
-            hidden_chrome = self._window_title.height() + reserved_bottom if clipped else 0
-            self.setMinimumHeight(self.MIN_HEIGHT[mode] + hidden_chrome)
             if self._v2_layout:
-                self._sync_v2_minimum_width()
+                self._sync_v2_minimum_size()
+            else:
+                self.setMinimumHeight(self.MIN_HEIGHT[mode])
         # macOS keeps its native caption in a window and reveals it in the fullscreen Space.
         title_overlay = sys.platform != "darwin" and overlay
         if not title_overlay:
@@ -4082,7 +4106,7 @@ class MainWindow(QMainWindow):
         self._v2_hover_button = button
 
     def _in_bottom_panel(self, widget: QWidget) -> bool:
-        panels = (self.panels, self._export_panel, *self._v2_tools) if self._v2_layout else (self.panels,)
+        panels = (self.panels, *self._v2_pills) if self._v2_layout else (self.panels,)
         return any(panel is widget or panel.isAncestorOf(widget) for panel in panels)
 
     def _update_overlay(self) -> None:
@@ -4166,10 +4190,14 @@ class MainWindow(QMainWindow):
             msg = None
         if msg is not None and msg[0] in (win_frame.WM_ENTERSIZEMOVE, win_frame.WM_EXITSIZEMOVE):
             self._end_proportional_resize()
+            was_resizing, self._native_resizing = self._native_resizing, False
             self._native_size_move = msg[0] == win_frame.WM_ENTERSIZEMOVE
             if self._native_size_move:
                 self._raise_pinned_window()
+            elif USE_D3D11 and was_resizing:
+                QTimer.singleShot(0, self.video, self.video.sync_surface)
         if msg is not None and msg[0] == win_frame.WM_SIZING:
+            self._native_resizing = self._native_size_move
             if not win_frame.shift_down():
                 self._end_proportional_resize()
             elif self._keep_aspect(int(msg[2]), msg[3]):              # T44
@@ -4838,15 +4866,9 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
     # ============================================================ helpers
-    def _v2_tool_toggled(self, tool: _FloatingTool, checked: bool) -> None:
-        if checked:
-            self._v2_recent = tool
+    def _toggle_v2_tool(self, tool: _FloatingTool) -> None:
+        self._v2_open_tool = None if self._v2_open_tool is tool else tool
         self._place_v2_tools()
-
-    def _use_v2_tool(self, tool: _FloatingTool) -> None:
-        if tool is not self._v2_recent:
-            self._v2_recent = tool
-            self._place_v2_tools()
 
     def _toggle_export_settings(self) -> None:
         if self.info is None:
@@ -4860,6 +4882,14 @@ class MainWindow(QMainWindow):
         if opened:
             self.format_button.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
+    @staticmethod
+    def _v2_tool_presentation(tools, available, gap):
+        for style in ("full", "summary"):
+            width = sum(tool.width_for(style) for tool in tools)
+            if width + gap * (len(tools) - 1) <= available:
+                return style
+        return "compact"
+
     def _place_v2_tools(self) -> None:
         if not self._ui_ready:
             return
@@ -4871,6 +4901,9 @@ class MainWindow(QMainWindow):
                 active.append(tool)
             else:
                 tool.hide()
+                tool.compact.hide()
+        if self._v2_open_tool not in active:
+            self._v2_open_tool = None
         self._v2_tools_top = None
         margin = theme.HGAP
         area = self._overlay_area()
@@ -4889,37 +4922,44 @@ class MainWindow(QMainWindow):
         else:
             self._export_panel.hide()
         if active:
-            available = self._central.width() - 2 * margin
+            available = area.width() - 2 * margin
             if self._export_panel.isVisible():
-                available = self._export_panel.x() - 2 * margin
-            recent = preview or (self._v2_recent if self._v2_recent in active else active[-1])
-            expanded = sum(tool.width_for(True) for tool in active) + margin * (len(active) - 1)
-            rows = [active]
-            for tool in active:
-                tool.set_expanded(expanded <= available or tool is recent)
-            width = sum(tool.width_for(tool.expanded) for tool in active) + margin * (len(active) - 1)
-            # At minimum width the compact tool may need its own row.
-            if len(active) > 1 and width > available:
-                rows = [[recent], [tool for tool in active if tool is not recent]]
-            for row in rows:
-                widths = [tool.width_for(tool.expanded) for tool in row]
-                width = sum(widths) + margin * (len(row) - 1)
-                top = bottom - _FloatingTool.HEIGHT
-                if self._export_panel.isVisible() and top < self._export_panel.geometry().bottom() + margin:
-                    if width > available:
-                        top = self._export_panel.y() - margin - _FloatingTool.HEIGHT
-                        x = (self._central.width() - width) // 2
-                    else:
-                        x = margin + (available - width) // 2
+                available = self._export_panel.x() - area.left() - 2 * margin
+            style = self._v2_tool_presentation(active, available, margin)
+            compact = style == "compact"
+            if not compact:
+                self._v2_open_tool = None
+            widths = [tool.width_for(style) for tool in active]
+            width = sum(widths) + margin * (len(active) - 1)
+            top = bottom - _FloatingTool.HEIGHT
+            x = area.left() + (area.width() - width) // 2
+            if self._export_panel.isVisible():
+                if width > available:
+                    top = self._export_panel.y() - margin - _FloatingTool.HEIGHT
                 else:
-                    x = (self._central.width() - width) // 2
-                for tool, tool_width in zip(row, widths):
-                    tool.setGeometry(x, top, tool_width, _FloatingTool.HEIGHT)
-                    tool.show()
-                    tool.raise_()
-                    x += tool_width + margin
-                self._v2_tools_top = top if self._v2_tools_top is None else min(top, self._v2_tools_top)
-                bottom = top - margin
+                    x = area.left() + margin + (available - width) // 2
+            for tool, tool_width in zip(active, widths):
+                tool.set_presentation(style)
+                row_panel = tool.compact if compact else tool
+                row_panel.setGeometry(x, top, tool_width, _FloatingTool.HEIGHT)
+                row_panel.show()
+                row_panel.raise_()
+                if not compact:
+                    tool.compact.hide()
+                elif tool is not self._v2_open_tool:
+                    tool.hide()
+                x += tool_width + margin
+            self._v2_tools_top = top
+            if self._v2_open_tool is not None:
+                tool = self._v2_open_tool
+                popup_width = tool.width_for("full")
+                popup_x = min(tool.compact.x(), area.right() + 1 - margin - popup_width)
+                popup_top = top - margin - _FloatingTool.HEIGHT
+                tool.setGeometry(max(area.left() + margin, popup_x), popup_top,
+                                 popup_width, _FloatingTool.HEIGHT)
+                tool.show()
+                tool.raise_()
+                self._v2_tools_top = popup_top
         if self.toast.isVisible():
             self.toast.reposition()
             self.toast.raise_above_video()

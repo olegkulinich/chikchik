@@ -398,7 +398,7 @@ class KeyReference(QLabel):
         if separator and modifier in ("Ctrl", "Alt", "Shift", "Cmd"):
             if gesture.startswith(("Drag", "Click")):
                 return [(modifier, True), (gesture, False)]
-        if text.startswith("Drag"):
+        if text.startswith(("Drag", "Click")):
             return [(text, False)]
         return _combo_parts(text)
 

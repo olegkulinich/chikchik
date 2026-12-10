@@ -440,7 +440,7 @@ class Field(QFrame):
 
 
 class FitField(Field):
-    """Fit the displayed value while reserving room for typing on focus."""
+    """Fit the displayed value and keep its width steady during editing."""
 
     def __init__(self, prefix: str, editing_width: int):
         super().__init__(prefix, editing_width)
@@ -448,22 +448,23 @@ class FitField(Field):
         self.edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.edit.textChanged.connect(self._fit_width)
 
+    def editing_width_reserve(self) -> int:
+        return max(0, self._editing_width - self.minimumWidth())
+
     def _fit_width(self) -> None:
         if self.edit.hasFocus():
             return
         layout = self.layout()
         margins = layout.contentsMargins()
         text_width = self.edit.fontMetrics().horizontalAdvance(self._value)
-        self.setFixedWidth(margins.left() + self.prefix.sizeHint().width() + layout.spacing()
-                           + max(text_width, self.edit.fontMetrics().horizontalAdvance("00"))
-                           + margins.right() + 6)  # QLineEdit's internal padding and caret
+        fitted = (margins.left() + self.prefix.sizeHint().width() + layout.spacing()
+                  + max(text_width, self.edit.fontMetrics().horizontalAdvance("00"))
+                  + margins.right() + 6)  # QLineEdit's internal padding and caret
+        self.setFixedWidth(fitted)
 
     def eventFilter(self, obj, event):
-        if obj is self.edit:
-            if event.type() == QEvent.Type.FocusIn:
-                self.setFixedWidth(max(self.width(), self._editing_width))
-            elif event.type() == QEvent.Type.FocusOut:
-                QTimer.singleShot(0, self, self._fit_width)
+        if obj is self.edit and event.type() == QEvent.Type.FocusOut:
+            QTimer.singleShot(0, self, self._fit_width)
         return super().eventFilter(obj, event)
 
 

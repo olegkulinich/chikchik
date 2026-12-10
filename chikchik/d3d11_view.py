@@ -6,7 +6,7 @@ from ctypes import wintypes
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal, QVariantAnimation
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPixmap, QRegion
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from . import startup_log
 from . import theme, win_frame
@@ -22,7 +22,7 @@ class CropLayer(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self._native_clip = None
         self._align_after_flush = QTimer(self, singleShot=True)
-        self._align_after_flush.timeout.connect(self.align_if_visible)
+        self._align_after_flush.timeout.connect(self._after_flush)
 
     def align_to(self, host: QWidget) -> bool:
         """Place the top-level alpha layer over the native child in screen pixels."""
@@ -88,6 +88,11 @@ class CropLayer(QWidget):
         if self.isVisible():
             self.align_to(self.view.host)
 
+    def _after_flush(self):
+        if self.isVisible():
+            self.align_if_visible()
+            self.view._finish_pill_handoffs(*self._painted_handoffs)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setClipRegion(self.view.exposed)
@@ -99,8 +104,10 @@ class CropLayer(QWidget):
             self.view._paint_crop(painter, shade_bounds=QRectF(self.rect()))
         self.view._paint_pills(painter)
         painter.end()
+        self._painted_handoffs = (self.view._pill_entering.copy(), self.view._pill_returning.copy())
         # Qt's layered-window flush can round the screen origin again at fractional DPI.
-        self._align_after_flush.start(0)
+        if not self._align_after_flush.isActive():
+            self._align_after_flush.start(0)
 
 
 class D3D11Surface(QWidget):
@@ -151,8 +158,15 @@ class D3D11Surface(QWidget):
         self.exposed = QRegion()
         self._pills = []
         self._pill_fades = {}
+        self._pill_entering = set()
+        self._pill_returning = set()
+        self._pill_render_ready = False
+        self._pill_warmup = QTimer(self, singleShot=True, interval=120)
+        self._pill_warmup.timeout.connect(self._warm_pill_render)
         self.controls = []
         self.owner = self.window()
+        self._resize_sync = QTimer(self, singleShot=True)
+        self._resize_sync.timeout.connect(self.sync_surface)
         self.owner.installEventFilter(self)
         self._ready = False
         self._closing = False
@@ -748,6 +762,33 @@ class D3D11Surface(QWidget):
         self.controls.append((control, pill))
         control.installEventFilter(self)
 
+    def _warm_pill_render(self):
+        if self._pill_render_ready or not self.layer.isVisible() or not self._pills:
+            return
+        if QApplication.mouseButtons() or self._press is not None:
+            self._pill_warmup.start()
+            return
+        # The first offscreen render of a visible panel can stall Qt. Pay that
+        # cost after the panel appears and while no pointer gesture is in progress.
+        control, _ = self._pills[0]
+        self._render_pill(control, self.layer.devicePixelRatioF())
+
+    def _render_pill(self, control, dpr):
+        rect = control.rect()
+        panel = QPixmap(rect.size() * dpr)
+        panel.setDevicePixelRatio(dpr)
+        panel.fill(Qt.transparent)
+        painter = QPainter(panel)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillPath(theme.pill_path(rect), QColor(theme.PILL_BORDER))
+        painter.fillPath(theme.pill_path(rect, 1), QColor(theme.PILL_FILL))
+        painter.setClipRegion(theme.pill_interior(rect))
+        control.render(painter, QPoint(), QRegion(),
+                       QWidget.DrawWindowBackground | QWidget.DrawChildren | QWidget.IgnoreMask)
+        painter.end()
+        self._pill_render_ready = True
+        return panel
+
     def _paint_pills(self, painter):
         if not self._pills:
             return
@@ -758,20 +799,8 @@ class D3D11Surface(QWidget):
             fade = self._pill_fades.get(control)
             if fade is not None:
                 # Composite the complete panel once, including its current field values.
-                # The real widget is masked out of the backing store during this pass.
-                dpr = painter.device().devicePixelRatioF()
-                panel = QPixmap(rect.size() * dpr)
-                panel.setDevicePixelRatio(dpr)
-                panel.fill(Qt.transparent)
-                panel_painter = QPainter(panel)
-                panel_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                local_rect = control.rect()
-                panel_painter.fillPath(theme.pill_path(local_rect), border)
-                panel_painter.fillPath(theme.pill_path(local_rect, 1), fill)
-                panel_painter.setClipRegion(theme.pill_interior(local_rect))
-                control.render(panel_painter, QPoint(), QRegion(),
-                               QWidget.DrawWindowBackground | QWidget.DrawChildren | QWidget.IgnoreMask)
-                panel_painter.end()
+                # Keep drawing the full panel while transferring it between layers.
+                panel = self._render_pill(control, painter.device().devicePixelRatioF())
                 painter.setOpacity(fade.currentValue())
                 painter.drawPixmap(rect.topLeft(), panel)
                 painter.setOpacity(1.0)
@@ -781,37 +810,77 @@ class D3D11Surface(QWidget):
         painter.restore()
 
     def _release_pill(self, control):
+        self._pill_entering.discard(control)
+        self._pill_returning.discard(control)
         fade = self._pill_fades.pop(control)
         fade.stop()
         fade.deleteLater()
         control.set_composited(False)
 
-    def _sync_pill_fades(self, pointer):
-        """Keep each widget in the crop layer until its fade back to opaque ends."""
-        before = set(self._pill_fades)
-        visible = {control for control, _ in self._pills} if pointer is not None else set()
-        hovered = next((control for control, rect in self._pills
-                        if pointer is not None and theme.pill_path(rect).contains(pointer)), None)
-        if hovered is not None and hovered not in self._pill_fades:
+    def _sync_pill_fades(self, drag, *, layer_visible=True, resizing=False):
+        """Use the crop layer for fades and for complete pills during native resize."""
+        visible = {control for control, _ in self._pills} if layer_visible else set()
+        overlapping = set()
+        if layer_visible and not resizing and drag is not None:
+            pointer, bounds = drag
+            for control, rect in self._pills:
+                path = theme.pill_path(rect)
+                if path.contains(pointer) or path.intersects(bounds):
+                    overlapping.add(control)
+        composited = visible if resizing else overlapping
+        for control in composited - self._pill_fades.keys():
             fade = QVariantAnimation(self)
             fade.setDuration(self.CROP_DRAG_PANEL_FADE_MS)
             fade.setStartValue(1.0)
             fade.setEndValue(1.0)
             fade.valueChanged.connect(lambda _: self.layer.update())
             fade.finished.connect(self.sync_surface)
-            self._pill_fades[hovered] = fade
-            hovered.set_composited(True)
+            self._pill_fades[control] = fade
+            self._pill_entering.add(control)
         for control, fade in tuple(self._pill_fades.items()):
-            target = self.CROP_DRAG_PANEL_OPACITY if control is hovered else 1.0
+            target = self.CROP_DRAG_PANEL_OPACITY if control in overlapping else 1.0
             current = fade.currentValue()
-            if control not in visible or (target == 1.0 and current == 1.0):
+            if control not in visible:
                 self._release_pill(control)
-            elif fade.endValue() != target:
-                fade.stop()
-                fade.setStartValue(current)
-                fade.setEndValue(target)
-                fade.start()
-        return before != self._pill_fades.keys()
+            elif control not in composited and current == 1.0:
+                if control in self._pill_entering:
+                    self._release_pill(control)
+                else:
+                    if fade.endValue() != 1.0:
+                        fade.stop()
+                        fade.setEndValue(1.0)
+                    self._pill_returning.add(control)
+            else:
+                if control in self._pill_returning:
+                    self._pill_returning.remove(control)
+                    self._pill_entering.add(control)
+                if fade.endValue() != target:
+                    fade.stop()
+                    fade.setCurrentTime(0)
+                    fade.setStartValue(current)
+                    fade.setEndValue(target)
+                    if control not in self._pill_entering:
+                        fade.start()
+
+    def _finish_pill_handoffs(self, painted_entries, painted_returns):
+        entering = self._pill_entering & painted_entries
+        returning = self._pill_returning & painted_returns
+        if not (entering or returning):
+            return
+        # The layered window has submitted an opaque copy. Paint the restored
+        # widgets into the owner before removing that copy from the layer.
+        for control in returning:
+            control.repaint()
+            if control in self._pill_returning:
+                self._release_pill(control)
+        for control in entering:
+            if control in self._pill_entering:
+                self._pill_entering.remove(control)
+                control.set_composited(True)
+                fade = self._pill_fades[control]
+                if fade.startValue() != fade.endValue():
+                    fade.start()
+        self.sync_surface()
 
     def eventFilter(self, obj, event):
         if (obj is self.owner and event.type() == QEvent.WindowStateChange
@@ -819,19 +888,28 @@ class D3D11Surface(QWidget):
             self.finish_fullscreen_transition()
         if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide,
                             QEvent.WindowStateChange, QEvent.DevicePixelRatioChange):
-            self.sync_surface()
+            self._sync_geometry()
         return super().eventFilter(obj, event)
 
+    def _sync_geometry(self):
+        if self.owner._native_resizing:
+            # A native resize step can move the canvas, title and multiple pills.
+            # Read their settled geometry once before updating the native masks.
+            if not self._resize_sync.isActive():
+                self._resize_sync.start(0)
+        else:
+            self.sync_surface()
+
     def sync_surface(self):
+        self._resize_sync.stop()
         if getattr(self, "_changing_canvas", False):
             return
         if self._closing or not self.isVisible() or self.owner.isMinimized():
-            self._sync_pill_fades(None)
+            self._sync_pill_fades(None, layer_visible=False)
             self.layer.hide()
             return
         region = QRegion(self.rect())
         origin = self.mapToGlobal(QPoint())
-        previous_pills = self._pills
         self._pills = []
         for control, pill in self.controls:
             if control.isVisible():
@@ -843,16 +921,26 @@ class D3D11Surface(QWidget):
                     self._pills.append((control, rect))
                 else:
                     region -= QRegion(rect)
-        opacity_changed = self._sync_pill_fades(self.crop_drag_position())
-        for control, rect in self._pills:
-            if control not in self._pill_fades:
-                region -= theme.pill_interior(rect)
         # Keep the native child mapped at its real size during preroll.
         # During a captured replacement the overlay covers it without moving it.
         # If capture failed, clip it past the edge of its actual native parent.
         frozen = self._replacement_image is not None
         preroll = not self._first_frame_ready or (
             self._replacement_token is not None and not frozen)
+        layer_visible = not preroll and getattr(self, "has_video", False)
+        self._sync_pill_fades(
+            self.crop_drag_geometry() if layer_visible and not frozen else None,
+            layer_visible=layer_visible, resizing=self.owner._native_resizing and not frozen)
+        host_region = QRegion(region)
+        for control, rect in self._pills:
+            interior = theme.pill_interior(rect)
+            if control not in self._pill_fades:
+                region -= interior
+            if (control not in self._pill_fades or control in self._pill_entering
+                    or control in self._pill_returning):
+                # Once a pill has moved into the layer, the video under it
+                # can resize without moving a separate hole for its interior.
+                host_region -= interior
         geometry = self.rect()
         if preroll:
             left_margin = max(0, self.mapTo(self.owner, QPoint()).x())
@@ -875,38 +963,42 @@ class D3D11Surface(QWidget):
         self.exposed = region
         # The same exposed rectangle can mean either a full surface or a
         # clipped one when the video grows underneath the overlay controls.
-        mask = QRegion() if region == QRegion(self.rect()) else region
+        mask = QRegion() if host_region == QRegion(self.rect()) else host_region
         if mask != self.host.mask():
             if mask.isEmpty():
                 self.host.clearMask()
             else:
                 self.host.setMask(mask)
-        video = not preroll and getattr(self, "has_video", False) and not region.isEmpty()
+        video = layer_visible and not host_region.isEmpty()
         self.host.setVisible(preroll or video)
+        for control in self._pill_returning:
+            control.set_composited(False)
         if video and (frozen or self.crop_overlay_visible() or self._pills):
             moved = self.layer.align_to(self.host)
             self.layer.show()
-            pills_moved = self.owner._native_size_move and self._pills != previous_pills
-            if (moved or pills_moved or opacity_changed) and not frozen:
-                # Replace the retained bitmap as the video mask changes.
+            if moved and not (frozen or self.owner._native_resizing):
+                # Refresh immediately for one-off moves. During a live resize,
+                # submit the settled layer through the normal Qt paint pass.
                 self.layer.repaint()
                 self.layer.align_to(self.host)
             else:
                 self.layer.update()
+            if self._pills and not self._pill_render_ready and not self._pill_warmup.isActive():
+                self._pill_warmup.start()
         else:
             self.layer.hide()
 
     def moveEvent(self, event):
         super().moveEvent(event)
-        self.sync_surface()
+        self._sync_geometry()
 
     def hideEvent(self, event):
-        self._sync_pill_fades(None)
+        self._sync_pill_fades(None, layer_visible=False)
         self.layer.hide()
         super().hideEvent(event)
 
     def paintEvent(self, event):
-        self.sync_surface()
+        self._sync_geometry()
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(
             theme.VIDEO_BG if self.has_video else self.empty_background))
@@ -923,4 +1015,4 @@ class D3D11Surface(QWidget):
         # A native child can cover the entire Qt backing store. Crop changes
         # must still reach its independent translucent window while paused.
         if hasattr(self, "layer"):
-            self.sync_surface()
+            self._sync_geometry()

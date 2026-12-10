@@ -328,8 +328,10 @@ class VideoView(VideoSurface):
         return (self.crop_enabled or self._draft is not None or self._crop_hover
                 or (self.edge_crop and self._crop_emphasis() > 0))
 
-    def crop_drag_position(self) -> QPointF | None:
-        return self._last_pointer_pos if self._draft is not None else None
+    def crop_drag_geometry(self) -> tuple[QPointF, QRectF] | None:
+        if self._draft is None:
+            return None
+        return self._last_pointer_pos, self.frame_to_view(self._draft)
 
     def _set_crop_alpha(self, alpha: float) -> None:
         self._crop_alpha = alpha
@@ -400,20 +402,31 @@ class VideoView(VideoSurface):
             painter.fillPath(shade, QColor(0, 0, 0, 140))
         outline, handles_color = self._crop_colors()
         stroke = self._crop_stroke()
-        pen = QPen(outline, stroke)
-        pen.setCosmetic(not self.edge_crop)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
         line = self._crop_line(shown, stroke)
-        painter.drawRect(line)
-        painter.setPen(Qt.PenStyle.NoPen)
         if self.edge_crop:
-            tabs = QPainterPath()
-            tabs.setFillRule(Qt.FillRule.WindingFill)
+            half = stroke / 2
+            outer = line.adjusted(-half, -half, half, half)
+            border = QPainterPath()
+            border.setFillRule(Qt.FillRule.WindingFill)
+            x, y, width, height = outer.getRect()
+            border.addRect(QRectF(x, y, width, stroke))
+            border.addRect(QRectF(x, outer.bottom() - stroke, width, stroke))
+            border.addRect(QRectF(x, y, stroke, height))
+            border.addRect(QRectF(outer.right() - stroke, y, stroke, height))
+            # A single fill keeps fractional joins between the border and tabs solid.
+            tabs = QPainterPath(border)
             for tab in self._crop_handles(line, stroke):
                 tabs.addRect(tab)
             painter.fillPath(tabs, handles_color)
+            if outline != handles_color:
+                painter.fillPath(border, outline)
         else:
+            pen = QPen(outline, stroke)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(line)
+            painter.setPen(Qt.PenStyle.NoPen)
             for outer in self._crop_handles(line, stroke):
                 painter.fillRect(outer, outline)
                 painter.fillRect(outer.adjusted(1, 1, -1, -1), handles_color)
@@ -437,17 +450,18 @@ class VideoView(VideoSurface):
         x0, x1 = line.left() - half, line.right() + half
         y0, y1 = line.top() - half, line.bottom() + half
         xmid, ymid = line.center().x(), line.center().y()
-        # The canvas clips tabs that extend beyond it.
+        horizontal = min(length, x1 - x0)
+        vertical = min(length, y1 - y0)
+        # Keep tabs outside their own edge and shorten the arms along short sides.
         left, right = x0 - extension, x1
         top, bottom = y0 - extension, y1
-        for x, along in ((left, x0), (right, x1 - length)):
-            yield QRectF(x, ymid - length / 2, extension, length)
-            yield QRectF(x, min(y0, top), extension, length + max(0, y0 - top))
-            yield QRectF(x, y1 - length, extension, max(length, bottom + extension - y1 + length))
-            yield QRectF(along, top, length, extension)
-            yield QRectF(along, bottom, length, extension)
-        yield QRectF(xmid - length / 2, top, length, extension)
-        yield QRectF(xmid - length / 2, bottom, length, extension)
+        for x in (left, right):
+            yield QRectF(x, ymid - vertical / 2, extension, vertical)
+            yield QRectF(x, top, extension, vertical + extension)
+            yield QRectF(x, y1 - vertical, extension, vertical + extension)
+        for y in (top, bottom):
+            for x in (x0, xmid - horizontal / 2, x1 - horizontal):
+                yield QRectF(x, y, horizontal, extension)
 
     # ------------------------------------------------------ geometry
     def display_size(self) -> tuple[int, int]:
