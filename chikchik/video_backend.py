@@ -5,3 +5,5 @@ import sys
 
 USE_D3D11 = (sys.platform == "win32" and not os.environ.get("QTC_SAFE_GL")
              and os.environ.get("QTC_VIDEO_BACKEND", "").lower() != "opengl")
+
+USE_IOSURFACE = (sys.platform == "darwin" and os.environ.get("QTC_MAC_IOSURFACE") == "1")

@@ -1,0 +1,205 @@
+"""Qt bridge for the opt-in macOS IOSurface renderer."""
+import ctypes as ct
+import os
+import time
+from contextlib import contextmanager
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCursor, QImage, QPainter
+from PySide6.QtWidgets import QApplication, QWidget
+
+from . import mac_fs_trace as trace
+
+_double_pointer = ct.POINTER(ct.c_double)
+_resize_callback = ct.CFUNCTYPE(None, ct.c_double, ct.c_double, _double_pointer, _double_pointer)
+_resize_notice = ct.CFUNCTYPE(None)
+
+
+class IOSurface(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._native = None
+        self._resize_view_id = None
+        self._geometry_depth = 0
+        self._geometry_key = None
+        self._had_overlay = False
+        self._fit_crop_key = None
+        self._cursor_sync = QTimer(self)
+        self._cursor_sync.setSingleShot(True)
+        self._cursor_sync.timeout.connect(self._sync_native_cursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+
+    def attach_layer(self, player):
+        library = os.environ.get("QTC_MAC_IOSURFACE_LIB")
+        if not library:
+            raise RuntimeError("Set QTC_MAC_IOSURFACE_LIB to the built render.dylib")
+        lib = ct.CDLL(library)
+        signatures = {
+            "attach": (ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_bool, ct.POINTER(ct.c_int)),
+            "begin": (None, ct.c_void_p, ct.c_bool),
+            "geometry": (None, ct.c_void_p, *([ct.c_double] * 4), ct.c_bool),
+            "overlay": (None, ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_size_t, ct.c_size_t,
+                        *([ct.c_double] * 4)),
+            "fit_crop": (None, ct.c_void_p, *([ct.c_double] * 11),
+                         ct.POINTER(ct.c_double), ct.c_size_t, ct.c_uint32, ct.c_uint32),
+            "detach": (None, ct.c_void_p),
+            "cursor": (None, ct.c_void_p, ct.c_char_p),
+        }
+        for name, (result, *args) in signatures.items():
+            function = getattr(lib, f"chik_layer_{name}")
+            function.restype, function.argtypes = result, args
+        status = ct.c_int()
+        self._native = lib.chik_layer_attach(int(self.winId()), player.handle,
+                                             trace.TRACE, ct.byref(status))
+        if not self._native:
+            raise RuntimeError(f"IOSurface render context failed ({status.value})")
+        self._layer_lib = lib
+
+    def close_layer(self):
+        if self._native:
+            if self._resize_view_id is not None:
+                self._layer_lib.chik_layer_window_resize(
+                    self._resize_view_id, _resize_callback(), _resize_notice())
+                self._resize_view_id = None
+                self._resize_callback = None
+                self._resize_notice = None
+            self._layer_lib.chik_layer_detach(self._native)
+            self._native = None
+
+    def install_proportional_resize(self, view_id, constrain, reset, align_caption=None):
+        install = self._layer_lib.chik_layer_window_resize
+        install.argtypes = (ct.c_void_p, _resize_callback, _resize_notice)
+        install.restype = None
+
+        @_resize_callback
+        def on_resize(frame_width, frame_height, width, height):
+            if width and height:
+                width[0], height[0] = constrain(width[0], height[0], frame_width, frame_height)
+            else:
+                reset()
+
+        self._resize_view_id = int(view_id)
+        self._resize_callback = on_resize
+        self._resize_notice = _resize_notice(align_caption) if align_caption is not None else _resize_notice()
+        install(self._resize_view_id, on_resize, self._resize_notice)
+
+    def sync_layer_cursor(self):
+        # Apply after Cocoa finishes dispatching the move and its cursor update.
+        if not self._cursor_sync.isActive():
+            self._cursor_sync.start(0)
+
+    def _sync_native_cursor(self):
+        window = self.window()
+        if (self._native and self.isActiveWindow() and QApplication.overrideCursor() is None
+                and window.childAt(window.mapFromGlobal(QCursor.pos())) is self):
+            self._layer_lib.chik_layer_cursor(self._native, self.cursor().shape().name.encode("ascii"))
+
+    def clear_layer_cursor(self):
+        self._cursor_sync.stop()
+        if self._native:
+            self._layer_lib.chik_layer_cursor(self._native, None)
+
+    def _layer_geometry(self):
+        rect = self.video_rect() if self.is_fit() else self.rect()
+        return (*rect.getRect(), self.has_video and not rect.isEmpty())
+
+    def _end_layer_geometry(self, key):
+        try:
+            # Publish the mask with the layer frames that its pixels were drawn for.
+            self.paint_layer_crop()
+        finally:
+            trace.mark("iosurface.geometry", key)
+            self._layer_lib.chik_layer_geometry(self._native, *key[:5])
+            self._geometry_key = key
+
+    def sync_layer_geometry(self, *, repaint_crop=False):
+        if not self._native or self._geometry_depth:
+            return
+        key = (*self._layer_geometry(), self.devicePixelRatioF())
+        if self._geometry_key == key:
+            if repaint_crop:
+                self.paint_layer_crop()
+            return
+        # AppKit can call back into paintEvent during the flush.
+        self._geometry_depth += 1
+        try:
+            self._layer_lib.chik_layer_begin(self._native, False)
+            self._end_layer_geometry(key)
+        finally:
+            self._geometry_depth -= 1
+
+    @contextmanager
+    def layer_transition(self):
+        if not self._native:
+            yield
+            return
+        outer = self._geometry_depth == 0
+        self._geometry_depth += 1
+        if outer:
+            self._layer_lib.chik_layer_begin(self._native, True)
+        try:
+            yield
+        finally:
+            try:
+                if outer:
+                    self._end_layer_geometry((*self._layer_geometry(), self.devicePixelRatioF()))
+            finally:
+                self._geometry_depth -= 1
+
+    def paint_layer_crop(self):
+        if not self._native:
+            return
+        if self.has_video and not self.size().isEmpty() and self.crop_overlay_visible():
+            if self.is_fit():
+                self._paint_fit_crop()
+                return
+            self._fit_crop_key = None
+            ratio = self.devicePixelRatioF()
+            image = QImage(round(self.width() * ratio), round(self.height() * ratio),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(ratio)
+            image.fill(Qt.GlobalColor.transparent)
+            with QPainter(image) as painter:
+                self._paint_crop(painter)
+            pixels = ct.c_char.from_buffer(image.bits())
+            self._layer_lib.chik_layer_overlay(self._native, ct.byref(pixels),
+                                               image.width(), image.height(), image.bytesPerLine(),
+                                               0, 0, 0, 0)
+            self._had_overlay = True
+        elif self._had_overlay:
+            self._layer_lib.chik_layer_overlay(self._native, None, 0, 0, 0, 0, 0, 0, 0)
+            self._had_overlay = False
+            self._fit_crop_key = None
+
+    def _paint_fit_crop(self):
+        started = time.perf_counter()
+        shown = self._shown_crop()
+        if shown is None:
+            if self._had_overlay:
+                self._layer_lib.chik_layer_overlay(self._native, None, 0, 0, 0, 0, 0, 0, 0)
+                self._had_overlay = False
+                self._fit_crop_key = None
+            return
+        logical_stroke = self._crop_stroke()
+        line = self._crop_line(shown, logical_stroke)
+        handles = tuple(value for rect in self._crop_handles(line, logical_stroke) for value in rect.getRect())
+        hole = (0., 0., 0., 0.)
+        picture = self.video_rect()
+        if not picture.isEmpty() and (self.crop_enabled or self._draft is not None):
+            hole = ((shown.x() - picture.x()) / picture.width(),
+                    (shown.y() - picture.y()) / picture.height(),
+                    shown.width() / picture.width(), shown.height() / picture.height())
+        stroke = logical_stroke if self.edge_crop else 1.0 / self.devicePixelRatioF()
+        outline, tabs = self._crop_colors()
+        key = (self.height(), stroke, *line.getRect(), *hole, float(not self.edge_crop),
+               outline.rgba(), tabs.rgba(), handles)
+        if key == self._fit_crop_key:
+            return
+        boxes = (ct.c_double * len(handles))(*handles)
+        self._layer_lib.chik_layer_fit_crop(self._native, *key[:-3], boxes, len(handles) // 4,
+                                           outline.rgba(), tabs.rgba())
+        self._fit_crop_key = key
+        self._had_overlay = True
+        if trace.TRACE and self._draft is not None:
+            print("iosurface.crop.fit", round((time.perf_counter() - started) * 1000, 3), flush=True)

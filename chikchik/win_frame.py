@@ -1,16 +1,23 @@
-"""T27 Hide UI on Windows: keep the native window (snap, Win+arrows, shadow, resize),
-just don't draw its frame — WM_NCCALCSIZE gives the whole window to the client area,
-WM_NCHITTEST hands the edges and our hover title strip back to Windows.
+"""Windows Hide UI keeps native moving, sizing and Snap.
 
-Everything here is a no-op on other platforms."""
+V2 clips the native window to the unchanged video canvas. The legacy UI uses
+WM_NCCALCSIZE to make the whole window client area. WM_NCHITTEST routes resize
+edges and the hover title to Windows in both modes.
+"""
 from __future__ import annotations
 
 import sys
 
+WM_WINDOWPOSCHANGED = 0x0047
 WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
+WM_NCPAINT = 0x0085
+WM_NCACTIVATE = 0x0086
+WM_NCMOUSELEAVE = 0x02A2
 
+HTTRANSPARENT = -1
 HTCAPTION = 2
+HTMINBUTTON, HTMAXBUTTON, HTCLOSE = 8, 9, 20
 HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT = 10, 11, 12, 13, 14
 HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = 15, 16, 17
 
@@ -19,9 +26,18 @@ ENABLED = sys.platform == "win32"
 if ENABLED:
     import ctypes
     from ctypes import wintypes
+    from PySide6.QtCore import QAbstractNativeEventFilter, QPoint
 
     _user32 = ctypes.windll.user32
     _dwm = ctypes.windll.dwmapi
+    _user32.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    _user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    _user32.GetWindowLongW.restype = wintypes.LONG
+    _dwm.DwmExtendFrameIntoClientArea.argtypes = (wintypes.HWND, ctypes.c_void_p)
+    _dwm.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+    _dwm.DwmDefWindowProc.argtypes = (*_user32.DefWindowProcW.argtypes, ctypes.POINTER(ctypes.c_ssize_t))
+    _dwm.DwmDefWindowProc.restype = wintypes.BOOL
 
     class _WINDOWPOS(ctypes.Structure):
         _fields_ = [("hwnd", wintypes.HWND), ("hwndInsertAfter", wintypes.HWND),
@@ -34,6 +50,26 @@ if ENABLED:
     class _MARGINS(ctypes.Structure):
         _fields_ = [("left", ctypes.c_int), ("right", ctypes.c_int),
                     ("top", ctypes.c_int), ("bottom", ctypes.c_int)]
+
+    class ResizeInput(QAbstractNativeEventFilter):
+        """Let Windows find the main window through native Qt child HWNDs."""
+
+        def __init__(self, window):
+            super().__init__()
+            self.window = window
+
+        def nativeEventFilter(self, event_type, ptr):
+            msg = message(event_type, ptr)
+            if msg is not None and msg[0] == WM_NCHITTEST and not self.window.isMaximized():
+                _, hwnd, _, lparam = msg
+                owner = int(self.window.winId())
+                if hwnd != owner and _user32.IsChild(wintypes.HWND(owner), wintypes.HWND(hwnd)):
+                    x, y = hit_test_point(self.window, owner, lparam)
+                    hit = self.window._resize_hit_test(QPoint(x, y))
+                    if hit:
+                        # HTTRANSPARENT repeats the hit test on the next HWND in this thread.
+                        return True, HTTRANSPARENT
+            return False, 0
 
 
 VK_OEM_5 = 0xDC          # the physical \\ | key on Windows, whatever the layout
@@ -63,6 +99,32 @@ def message(event_type, message_ptr):
     return msg.message, msg.hWnd, msg.wParam, msg.lParam
 
 
+def extend_caption_client(hwnd, wparam, lparam):
+    rect = _NCCALCSIZE_PARAMS.from_address(lparam).rgrc[0] if wparam else wintypes.RECT.from_address(lparam)
+    top, left = rect.top, rect.left
+    _user32.DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam)
+    # Leave the off-screen resize border out of a maximized client.
+    rect.top = top + rect.left - left if _user32.IsZoomed(hwnd) else top
+
+
+def caption_hit(msg):
+    kind, hwnd, wparam, lparam = msg
+    result = ctypes.c_ssize_t()
+    if _dwm.DwmDefWindowProc(hwnd, kind, wparam, lparam, ctypes.byref(result)):
+        return result.value
+    return None
+
+
+def caption_button_width(widget):
+    hwnd = wintypes.HWND(int(widget.winId()))
+    bounds = wintypes.RECT()
+    if (_dwm.DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS,
+                                  ctypes.byref(bounds), ctypes.sizeof(bounds)) != 0
+            or bounds.left >= bounds.right):
+        return 138
+    return round((bounds.right - bounds.left) / widget.devicePixelRatioF())
+
+
 def calc_size(hwnd, wparam, lparam) -> bool:
     """WM_NCCALCSIZE: client area = the whole window. A maximized window hangs its
     frame off-screen, so pull the client rect back in by the frame thickness."""
@@ -88,37 +150,129 @@ def calc_size(hwnd, wparam, lparam) -> bool:
 
 
 DWMWA_BORDER_COLOR = 34            # Windows 11 (build 22000+); error on Windows 10
+DWMWA_CAPTION_BUTTON_BOUNDS = 5
 DWMWA_COLOR_NONE = 0xFFFFFFFE
 DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
+DWMWA_NCRENDERING_POLICY = 2
+DWMNCRP_USEWINDOWSTYLE, DWMNCRP_DISABLED = 0, 1
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_DEFAULT, DWMWCP_DONOTROUND = 0, 1
 
 
-def _set_border_color(hwnd: int, color: int) -> None:
-    """T54c: the Win11 1 px window border — none in Hide UI, system default otherwise.
-    Windows 10 rejects the attribute: ignored."""
+def _set_dwm_attribute(hwnd, attribute: int, value: int) -> None:
+    # Older versions of Windows return an error for unsupported attributes.
+    data = ctypes.c_uint32(value)
+    _dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(data), ctypes.sizeof(data))
+
+
+def set_transition_animation(widget, enabled: bool) -> None:
+    # DWMWA_TRANSITIONS_FORCEDISABLED, independent of desktop animation settings.
+    _set_dwm_attribute(wintypes.HWND(int(widget.winId())), 3, int(not enabled))
+
+
+def capture_caption(widget, width):
+    """Copy the visible Win32 caption, which QWidget.grab omits."""
+    import struct
+
+    from PySide6.QtGui import QImage
+
+    hwnd = wintypes.HWND(int(widget.winId()))
+    window, visible, client = wintypes.RECT(), wintypes.RECT(), wintypes.POINT()
+    if not (_user32.GetWindowRect(hwnd, ctypes.byref(window))
+            and _user32.ClientToScreen(hwnd, ctypes.byref(client))
+            and _dwm.DwmGetWindowAttribute(
+                hwnd, 9, ctypes.byref(visible), ctypes.sizeof(visible)) == 0):
+        return None
+    stride = (window.right - window.left) * 4
+    height = client.y - window.top
+    left = client.x - window.left
+    top = max(0, visible.top - window.top)
+    if height <= top or left < 0 or left + width > stride // 4:
+        return None
+
+    gdi = ctypes.windll.gdi32
+    gdi.CreateCompatibleDC.restype = wintypes.HDC
+    gdi.CreateDIBSection.restype = wintypes.HBITMAP
+    gdi.SelectObject.restype = wintypes.HANDLE
+    dc = wintypes.HDC(gdi.CreateCompatibleDC(None))
+    if not dc:
+        return None
+    bits = ctypes.c_void_p()
+    # BITMAPINFOHEADER for a top-down, 32-bit RGB DIB.
+    header = struct.pack("<IiiHHIIiiII", 40, stride // 4, -height, 1, 32,
+                         0, 0, 0, 0, 0, 0)
+    bitmap = wintypes.HBITMAP(gdi.CreateDIBSection(dc, header, 0,
+                                                 ctypes.byref(bits), None, 0))
     try:
-        fn = _dwm.DwmSetWindowAttribute
-        fn.restype = ctypes.c_long
-        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
-        value = ctypes.c_uint32(color)
-        fn(ctypes.c_void_p(hwnd), DWMWA_BORDER_COLOR, ctypes.byref(value), ctypes.sizeof(value))
-    except Exception:
-        pass
+        if not bitmap:
+            return None
+        previous = wintypes.HANDLE(gdi.SelectObject(dc, bitmap))
+        try:
+            if not _user32.PrintWindow(hwnd, dc, 2):  # PW_RENDERFULLCONTENT
+                return None
+            pixels = ctypes.string_at(bits, stride * height)
+            caption = QImage(pixels, stride // 4, height, stride, QImage.Format_RGB32)
+            return caption.copy(left, top, width, height - top)
+        finally:
+            gdi.SelectObject(dc, previous)
+    finally:
+        if bitmap:
+            gdi.DeleteObject(bitmap)
+        gdi.DeleteDC(dc)
 
 
-def refresh(widget, hidden: bool) -> None:
-    """Re-run WM_NCCALCSIZE after switching. T54 (B2): Hide UI = video only — no DWM
-    margin (it drew the shadow) and no Win11 border."""
+def _set_rect_region(hwnd, left: int, top: int, right: int, bottom: int, *, redraw=False) -> bool:
+    gdi = ctypes.windll.gdi32
+    gdi.CreateRectRgn.restype = wintypes.HRGN
+    region = gdi.CreateRectRgn(left, top, right, bottom)
+    if not region:
+        return False
+    if _user32.SetWindowRgn(hwnd, wintypes.HRGN(region), redraw):
+        return True  # Windows owns the region after success.
+    gdi.DeleteObject(wintypes.HRGN(region))
+    return False
+
+
+def activate_without_frame_paint(hwnd, active) -> int:
+    # Keep the activation change while suppressing the hidden native caption paint.
+    return _user32.DefWindowProcW(hwnd, WM_NCACTIVATE, active, -1)
+
+
+def set_canvas_region(widget, canvas, *, redraw=False) -> bool:
+    """Clip a window to its canvas without changing its native geometry."""
+    hwnd = wintypes.HWND(int(widget.winId()))
+    if canvas is None:
+        return bool(_user32.SetWindowRgn(hwnd, None, redraw))
+    frame = wintypes.RECT()
+    client = wintypes.POINT()
+    if not (_user32.GetWindowRect(hwnd, ctypes.byref(frame))
+            and _user32.ClientToScreen(hwnd, ctypes.byref(client))):
+        return False
+    dpr = widget.devicePixelRatioF()
+    left = client.x - frame.left + round(canvas.x() * dpr)
+    top = client.y - frame.top + round(canvas.y() * dpr)
+    return _set_rect_region(hwnd, left, top, left + round(canvas.width() * dpr),
+                            top + round(canvas.height() * dpr), redraw=redraw)
+
+
+def refresh(widget, hidden: bool, *, clean: bool = False,
+            recalculate: bool = True, caption_height: int = 0) -> None:
+    """Apply the frame appearance and, for legacy Hide UI, recalculate its client area."""
     if not ENABLED:
         return
-    try:
-        hwnd = int(widget.winId())
-        margins = _MARGINS(0, 0, 0, 0)
-        _dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
-        _set_border_color(hwnd, DWMWA_COLOR_NONE if hidden else DWMWA_COLOR_DEFAULT)
-        # SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
-        _user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0004 | 0x0010 | 0x0020)
-    except Exception:
-        pass
+    hwnd = wintypes.HWND(int(widget.winId()))
+    margins = _MARGINS(0, 0, round(caption_height * widget.devicePixelRatioF()), 0)
+    _dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
+    _set_dwm_attribute(hwnd, DWMWA_BORDER_COLOR,
+                       DWMWA_COLOR_NONE if hidden else DWMWA_COLOR_DEFAULT)
+    if clean:
+        _set_dwm_attribute(hwnd, DWMWA_NCRENDERING_POLICY,
+                           DWMNCRP_DISABLED if hidden else DWMNCRP_USEWINDOWSTYLE)
+        _set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                           DWMWCP_DONOTROUND if hidden else DWMWCP_DEFAULT)
+    if recalculate:
+        # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
+        _user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
 
 
 def edge_hit(x: int, y: int, width: int, height: int, band: int) -> int:
@@ -142,6 +296,16 @@ def edge_hit(x: int, y: int, width: int, height: int, band: int) -> int:
     if bottom:
         return HTBOTTOM
     return 0
+
+
+def hit_test_point(widget, hwnd: int, lparam: int) -> tuple[int, int]:
+    """Decode WM_NCHITTEST's screen point to logical pixels in the widget."""
+    x = ctypes.c_short(lparam & 0xFFFF).value
+    y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+    point = wintypes.POINT(x, y)
+    _user32.ScreenToClient(wintypes.HWND(hwnd), ctypes.byref(point))
+    scale = widget.devicePixelRatioF()
+    return round(point.x / scale), round(point.y / scale)
 
 
 # ------------------------------------------------ T44 / T45 (group 6: window as PiP)
@@ -224,6 +388,13 @@ def keep_aspect(rect, edge: int, extra_w: int, extra_h: int, aspect: float,
         rect.bottom = rect.top + h
 
 
+def raise_without_owner(hwnd) -> None:
+    """Raise an overlay without restacking its owner."""
+    if ENABLED and hwnd:
+        # HWND_TOP, NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER
+        _user32.SetWindowPos(wintypes.HWND(int(hwnd)), None, 0, 0, 0, 0, 0x0213)
+
+
 def set_topmost(hwnd, on: bool) -> None:
     """T45: Pin on Top through WinAPI — Qt's WindowStaysOnTopHint re-creates the
     native window, which breaks the OpenGL view and the Hide UI frame."""
@@ -233,6 +404,10 @@ def set_topmost(hwnd, on: bool) -> None:
     after = wintypes.HWND(-1 if on else -2)       # HWND_TOPMOST / HWND_NOTOPMOST
     _user32.SetWindowPos(wintypes.HWND(int(hwnd)), after, 0, 0, 0, 0,
                          swp_nosize | swp_nomove | swp_noactivate)
+
+
+def is_topmost(hwnd) -> bool:
+    return bool(_user32.GetWindowLongW(hwnd, -20) & 0x0008)  # GWL_EXSTYLE, WS_EX_TOPMOST
 
 
 def window_size(hwnd) -> tuple[int, int, int, int] | None:
