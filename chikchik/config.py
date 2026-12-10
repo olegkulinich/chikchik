@@ -6,9 +6,12 @@ from dataclasses import dataclass
 from PySide6.QtCore import QObject, QSettings, Signal
 from PySide6.QtGui import QKeySequence
 
+from .backend import SCALES
+
 # Stored ids stay "normal"/"small" (shown as Medium/Low) so saved choices survive updates.
 QUALITY = {"high": 18, "normal": 20, "small": 25}
 SPEEDS = ("fast", "medium", "slow")
+SCALE_PRESETS = {f"{value:.2f}": value for value in SCALES}
 
 DEFAULTS = {
     "quality": "normal",     # high | normal | small  (High / Medium / Low)
@@ -17,6 +20,10 @@ DEFAULTS = {
     "autoplay": "0",         # T35; T103: off by default (neutral defaults, principle 1)
     "default_format": "mp4", # T25: mp4 | gif | png | copy (Original)
     "last_used": "0",        # T25: open with the format of the last export
+    "default_scale": "1.00",
+    "last_scale_used": "0",
+    "last_scale": "",
+    "custom_width": "",
     "last_format": "",       # T25: format of the last successful export
     "frames_mode": "0",      # T39: show frames instead of timecode
     "pin_on_top": "0",       # T45: window stays above others (remembered)
@@ -151,6 +158,17 @@ class Config(QObject):
             return self.get("last_format")
         return self.get("default_format")
 
+    def start_scale(self) -> str:
+        value = self.get("last_scale") if self.flag("last_scale_used") else ""
+        return value or self.get("default_scale")
+
+    def custom_width(self) -> int | None:
+        try:
+            width = int(self.get("custom_width"))
+        except ValueError:
+            return None
+        return width if width > 0 else None
+
     @property
     def crf(self) -> int:
         return QUALITY.get(self.get("quality"), 20)
@@ -246,6 +264,12 @@ class Config(QObject):
 
     def set_popover_offset(self, name: str, x: int, y: int) -> None:
         self._store.setValue(f"ui/popover_{name}", f"{x},{y}")
+
+    def hotkeys_height(self) -> int | None:
+        return self._store.value("ui/hotkeys_height", 0, type=int) or None
+
+    def set_hotkeys_height(self, height: int) -> None:
+        self._store.setValue("ui/hotkeys_height", height)
 
     def ui_mode(self) -> str:
         """T27: normal | minimal (Minimize UI) | hidden (Hide UI) — remembered."""

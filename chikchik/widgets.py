@@ -1,8 +1,8 @@
 """Small custom widgets: fields, buttons, timeline, popover, toast."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QKeyCombination, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QKeySequence, QPainter, QPainterPath, QPolygonF
+from PySide6.QtCore import QEvent, QKeyCombination, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QKeyEvent, QKeySequence, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -23,7 +23,7 @@ import time
 
 from PySide6.QtGui import QCursor, QFont, QFontDatabase, QInputDevice, QPointingDevice
 
-from . import perf_log
+from . import perf_log, win_frame
 from . import theme
 from . import timecode
 
@@ -179,11 +179,13 @@ class Field(QFrame):
     nudged = Signal(int, bool)
     tabbed = Signal(bool)          # 12.24: Tab (False) / Shift+Tab (True) while editing
     ctrl_clicked = Signal()        # T39: Ctrl+click (Cmd on macOS) on the ⌛ field
+    prefix_clicked = Signal()
     scrub_started = Signal()
     scrub_finished = Signal()
     left = Signal()
 
     PX_PER_STEP = 3
+    SCRUB_THRESHOLD = 3
     WARP = 100          # px from the press point before the cursor is put back
 
     def __init__(self, prefix: str, width: int, parent=None, icon: QWidget | None = None):
@@ -209,9 +211,13 @@ class Field(QFrame):
             self.prefix.hide()
         self._value = ""
         self.ctrl_click = False        # T39: only the ⌛ field reacts to Ctrl+click
+        self.clickable_prefix = False
+        self.scrub_prefix_only = False
+        self.scrub_while_editing = False
         self._origin: QPoint | None = None
         self._last_x = 0.0
         self._button = Qt.MouseButton.NoButton
+        self._prefix_click = False
         self._scrubbing = False
         self._pen = False
         self._acc = 0.0
@@ -222,6 +228,13 @@ class Field(QFrame):
         self.edit.escaped.connect(self._escape)
         self.edit.stepped.connect(self._arrow_step)
         self.edit.tabbed.connect(self.tabbed)
+
+    def align_text(self) -> None:
+        self.setProperty("focusOutline", True)
+        # Use the same 24 px box as the adjacent labels and buttons.
+        if isinstance(self.prefix, QLabel):
+            self.layout().setAlignment(self.prefix, Qt.Alignment())
+        self.edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def setText(self, text: str) -> None:
         self._value = text
@@ -258,18 +271,28 @@ class Field(QFrame):
 
     # --- scrubbing
     def _press(self, event) -> bool:
-        if not self.edit.isEnabled() or self.edit.hasFocus():
+        button = event.button()
+        if not self.edit.isEnabled() or button not in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             return False
-        if (event.button() == Qt.MouseButton.LeftButton
+        origin = event.globalPosition().toPoint()
+        on_prefix = (button == Qt.MouseButton.LeftButton and self.prefix.isVisible()
+                     and self.prefix.rect().contains(self.prefix.mapFromGlobal(origin)))
+        if self.edit.hasFocus():
+            if self.clickable_prefix and on_prefix:
+                self.edit.clearFocus()
+            elif not (self.scrub_while_editing and button == Qt.MouseButton.MiddleButton):
+                return False
+        if (button == Qt.MouseButton.LeftButton
                 and event.modifiers() & Qt.KeyboardModifier.ControlModifier
                 and self.ctrl_click):
             self.ctrl_clicked.emit()
             return True
-        if event.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+        if self.scrub_prefix_only and button == Qt.MouseButton.LeftButton and not on_prefix:
             return False
-        self._origin = event.globalPosition().toPoint()
-        self._last_x = float(self._origin.x())
-        self._button = event.button()
+        self._origin = origin
+        self._last_x = float(origin.x())
+        self._button = button
+        self._prefix_click = self.clickable_prefix and on_prefix and not event.modifiers()
         self._scrubbing = False
         self._pen = _is_pen(event)
         self._acc = 0.0
@@ -278,9 +301,12 @@ class Field(QFrame):
     def _move(self, event) -> bool:
         if self._origin is None:
             return False
+        if not event.buttons() & self._button:
+            self.cancel_scrub()
+            return False
         origin = QPointF(self._origin)
         if not self._scrubbing:
-            if abs(event.globalPosition().x() - origin.x()) < 3:
+            if abs(event.globalPosition().x() - origin.x()) < self.SCRUB_THRESHOLD:
                 return True
             self._scrubbing = True
             self.scrub_started.emit()
@@ -303,7 +329,7 @@ class Field(QFrame):
         return True
 
     def _release(self, event) -> bool:
-        if self._origin is None:
+        if self._origin is None or event.button() != self._button:
             return False
         was_scrubbing = self._scrubbing
         origin, self._origin = self._origin, None
@@ -313,9 +339,22 @@ class Field(QFrame):
                 QCursor.setPos(origin)       # cursor reappears where the scrub started
             QApplication.restoreOverrideCursor()
             self.scrub_finished.emit()
+        elif self._prefix_click:
+            pos = event.globalPosition()
+            if abs(pos.x() - origin.x()) < self.SCRUB_THRESHOLD and self.prefix.rect().contains(
+                    self.prefix.mapFromGlobal(pos.toPoint())):
+                self.prefix_clicked.emit()
         elif self._button == Qt.MouseButton.LeftButton:
             self.edit.setFocus(Qt.FocusReason.MouseFocusReason)
         return True
+
+    def cancel_scrub(self) -> None:
+        self._origin = None
+        self._button = Qt.MouseButton.NoButton
+        if self._scrubbing:
+            self._scrubbing = False
+            QApplication.restoreOverrideCursor()
+            self.scrub_finished.emit()
 
     def mousePressEvent(self, event) -> None:
         if not self._press(event):
@@ -370,12 +409,18 @@ class Field(QFrame):
                     QTimer.singleShot(0, self.edit.selectAll)
                 return False
             return self._release(event)
-        if kind == QEvent.Type.MouseButtonDblClick and not self.edit.hasFocus():
-            return True
+        if kind == QEvent.Type.MouseButtonDblClick:
+            # Qt delivers the second press of a fast click pair as a double-click.
+            if self.clickable_prefix and obj is self.prefix and event.button() == Qt.MouseButton.LeftButton:
+                return self._press(event)
+            if not self.edit.hasFocus():
+                return True
         if kind == QEvent.Type.Wheel:
             self.wheelEvent(event)
             return True
         if obj is self.edit:
+            if self.property("focusOutline") and kind in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+                theme.set_flag(self, "editing", kind == QEvent.Type.FocusIn)
             if kind == QEvent.Type.FocusIn and self._select_press is None:
                 QTimer.singleShot(0, self.edit.selectAll)   # mouse: selected on release
             elif kind == QEvent.Type.FocusOut:
@@ -394,6 +439,35 @@ class Field(QFrame):
         self.edit.clearFocus()
 
 
+class FitField(Field):
+    """Fit the displayed value and keep its width steady during editing."""
+
+    def __init__(self, prefix: str, editing_width: int):
+        super().__init__(prefix, editing_width)
+        self._editing_width = editing_width
+        self.edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.edit.textChanged.connect(self._fit_width)
+
+    def editing_width_reserve(self) -> int:
+        return max(0, self._editing_width - self.minimumWidth())
+
+    def _fit_width(self) -> None:
+        if self.edit.hasFocus():
+            return
+        layout = self.layout()
+        margins = layout.contentsMargins()
+        text_width = self.edit.fontMetrics().horizontalAdvance(self._value)
+        fitted = (margins.left() + self.prefix.sizeHint().width() + layout.spacing()
+                  + max(text_width, self.edit.fontMetrics().horizontalAdvance("00"))
+                  + margins.right() + 6)  # QLineEdit's internal padding and caret
+        self.setFixedWidth(fitted)
+
+    def eventFilter(self, obj, event):
+        if obj is self.edit and event.type() == QEvent.Type.FocusOut:
+            QTimer.singleShot(0, self, self._fit_width)
+        return super().eventFilter(obj, event)
+
+
 # ------------------------------------------------------- special buttons
 
 
@@ -407,14 +481,19 @@ class PlayButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedSize(48, theme.H)
         self.setToolTip("Play / Pause")
+        self.large_icon = False
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(theme.TEXT if self.isEnabled() else theme.DIM))
+        p.setBrush(QColor(("#FFFFFF" if self.underMouse() else theme.TEXT) if self.isEnabled() else theme.DIM))
         c = QPointF(self.rect().center()) + QPointF(0.5, 0.5)
+        if self.large_icon:
+            p.translate(c)
+            p.scale(1.3, 1.3)
+            c = QPointF()
         if self.isChecked():  # playing → pause icon
             p.drawRoundedRect(QRectF(c.x() - 4, c.y() - 4.5, 3, 9), 0.5, 0.5)
             p.drawRoundedRect(QRectF(c.x() + 1, c.y() - 4.5, 3, 9), 0.5, 0.5)
@@ -431,9 +510,13 @@ class ProgressButton(QPushButton):
     """Export button: while busy shows the progress with a fill; on hover it turns
     red and reads "Cancel" (T19c) — a click cancels."""
 
-    def __init__(self, text: str, parent=None):
+    def __init__(self, text: str, parent=None, *, compact: bool = False):
         super().__init__(text, parent)
         self.idle_text = text
+        self._compact = compact
+        self._minimum_width = 52 if compact else 64
+        self._label_padding = 12 if compact else 28
+        self.setMinimumWidth(self._minimum_width)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -443,26 +526,31 @@ class ProgressButton(QPushButton):
     def set_idle_text(self, text: str) -> None:
         """T42: the label follows Save To (Export / Export to…)."""
         self.idle_text = text
-        # padding 10 px + 4 px air per side: the label never gets clipped
-        self.setMinimumWidth(max(64, self.fontMetrics().horizontalAdvance(text) + 28))
         if not self.busy:
-            self.setText(text)
-        self.updateGeometry()
+            self._show_idle()
+
+    def _show_idle(self) -> None:
+        metrics = self.fontMetrics()
+        idle_width = metrics.horizontalAdvance(self.idle_text) + self._label_padding
+        self.setFixedWidth(max(self._minimum_width, idle_width))
+        self.setText(self.idle_text)
 
     def set_busy(self, busy: bool) -> None:
         self.busy = busy
         self.percent = 0
-        self.setText("0%" if busy else self.idle_text)
+        if busy:
+            self.setText("0%")
+        else:
+            self._show_idle()
         self.update()
 
     def set_percent(self, percent: int) -> None:
         self.set_progress(0, 1, percent)
 
     def set_progress(self, stage: int, total: int, percent: int) -> None:
-        """Fill = overall progress; text shows the stage when there are several."""
-        self.percent = round((stage + percent / 100) / max(1, total) * 100)
-        prefix = f"{stage + 1}/{total} · " if total > 1 else ""
-        self.setText(f"{prefix}{percent}%")
+        """Show overall progress in both the fill and the label."""
+        self.percent = round((stage * 100 + percent) / max(1, total))
+        self.setText(f"{self.percent}%")
         self.update()
 
     def event(self, event) -> bool:
@@ -477,20 +565,20 @@ class ProgressButton(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), theme.RADIUS, theme.RADIUS)
+        path.addRoundedRect(QRectF(self.rect()), 12, 12)
         if self.underMouse() and self.isEnabled():
             p.fillPath(path, QColor(theme.ERROR_BG))
             p.setPen(QColor(theme.ERROR_FG))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Cancel")
             p.end()
             return
-        p.fillPath(path, QColor(theme.BUTTON))
+        p.fillPath(path, QColor(theme.V2_EXPORT_PROGRESS_TRACK if self._compact else theme.BUTTON))
         p.setClipPath(path)
         fill = QRectF(self.rect())
         fill.setWidth(fill.width() * self.percent / 100)
-        p.fillRect(fill, QColor(theme.ACTIVE))
+        p.fillRect(fill, QColor(theme.EXPORT_PROGRESS_FILL))
         p.setClipping(False)
-        p.setPen(QColor(theme.TEXT))
+        p.setPen(QColor(theme.V2_EXPORT_PROGRESS_TEXT if self._compact else theme.TEXT))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
         p.end()
 
@@ -599,8 +687,11 @@ class Timeline(QWidget):
     in_dragged = Signal(float)
     out_dragged = Signal(float)
     edge_preview = Signal(float, bool)     # In/Out edge drag: time, final (release)
+    inactive_edge_dragged = Signal(str, float, bool)
+    inactive_edge_clicked = Signal()
     range_moved = Signal(float, bool)      # T51 Ctrl+Drag: new In (length kept), final
 
+    TRIM_HANDLE = 4
     EDGE = 6          # px grab zone around In/Out edges
     DRAG_START = 3    # px before a click becomes a drag
     MINIMAP_H = 2     # px
@@ -624,8 +715,25 @@ class Timeline(QWidget):
         self.trim_in = 0.0
         self.trim_out = 0.0
         self.trim_enabled = False
+        self.trim_preview: tuple[float, float] | None = None
+        self.edge_trim = False
+        self.hover_ruler = False
+        self._ruler_alpha = 0.0
+        self._ruler_fade = QVariantAnimation(self)
+        self._ruler_fade.setDuration(100)
+        self._ruler_fade.valueChanged.connect(self._set_ruler_alpha)
+        self.trim_editable = True
+        self._trim_hover = None
+        self._trim_grab_offset = 0.0
+        self._inactive_edge_press = False
         self.view_start = 0.0
         self.view_end = 0.0
+        self._minimap_fade = QVariantAnimation(self)
+        self._minimap_fade.setDuration(100)
+        self._minimap_fade.setStartValue(1.0)
+        self._minimap_fade.setEndValue(0.0)
+        self._minimap_fade.valueChanged.connect(lambda _: self.update())
+        self._minimap_fade_view = (0.0, 0.0)
         self._drag: str | None = None   # "seek" | "in" | "out" | "range"
         self._range0 = (0.0, 0.0)       # T51: (In, Out) when Ctrl+Drag started
         self._press_x = 0.0
@@ -648,7 +756,13 @@ class Timeline(QWidget):
         self.duration = max(0.0, duration)
         if frame_duration:
             self.frame_duration = frame_duration
+        self._minimap_fade.stop()
         self.view_start, self.view_end = 0.0, self.duration
+        self.trim_preview = None
+        if self._inactive_edge_press:
+            self._drag = None
+            self._inactive_edge_press = False
+        self._trim_hover = None
         self.update()
 
     def set_position(self, position: float) -> None:
@@ -667,6 +781,7 @@ class Timeline(QWidget):
 
     def set_trim_enabled(self, enabled: bool) -> None:
         self.trim_enabled = enabled
+        self._trim_hover = None
         self.update()
 
     def set_frame_offset(self, offset: int) -> None:
@@ -696,28 +811,65 @@ class Timeline(QWidget):
     def _span(self) -> float:
         return max(1e-9, self.view_end - self.view_start)
 
+    def _track_left(self) -> int:
+        return self.TRIM_HANDLE if self.edge_trim else 0
+
+    def _track_span(self) -> int:
+        return max(1, self.width() - 1 - 2 * self._track_left())
+
     def _x(self, t: float) -> float:
         if self.duration <= 0:
             return 0.0
-        return (t - self.view_start) / self._span() * (self.width() - 1)
+        return self._track_left() + (t - self.view_start) / self._span() * self._track_span()
 
     def _t(self, x: float) -> float:
         if self.width() <= 1:
             return 0.0
-        t = self.view_start + x / (self.width() - 1) * self._span()
+        t = self.view_start + (x - self._track_left()) / self._track_span() * self._span()
         return max(0.0, min(self.duration, t))
 
     def _set_view(self, start: float, span: float) -> None:
+        was_zoomed = self.is_zoomed()
+        previous_view = self.view_start, self.view_end
         span = max(self._min_span(), min(self.duration, span))
         start = max(0.0, min(self.duration - span, start))
         self.view_start, self.view_end = start, start + span
+        if self.hover_ruler:
+            if self.is_zoomed():
+                self._minimap_fade.stop()
+            elif was_zoomed:
+                self._minimap_fade_view = previous_view
+                self._minimap_fade.start()
         self.update()
 
     def _min_span(self) -> float:
-        frames_visible = max(1.0, (self.width() - 1) / self.MAX_PX_PER_FRAME)
+        frames_visible = max(1.0, self._track_span() / self.MAX_PX_PER_FRAME)
         return min(self.duration, frames_visible * self.frame_duration)
 
+    def _trim_edge_x(self, edge: str) -> float:
+        index = 0 if edge == "in" else 1
+        if self.trim_preview is not None:
+            t = self.trim_preview[index]
+        elif self.trim_enabled:
+            t = (self.trim_in, self.trim_out)[index]
+        else:
+            t = (self.view_start, self.view_end)[index]
+        bound = (self.view_start, self.view_end)[index]
+        # A visible boundary can snap half a frame outside the viewport.
+        if abs(t - bound) <= self.frame_duration / 2 + 1e-9:
+            t = min(self.view_end, max(self.view_start, t))
+        return self._x(t)
+
     def _edge_at(self, x: float) -> str | None:
+        if self.edge_trim:
+            if self.duration <= 0 or not self.trim_editable:
+                return None
+            positions = (self._trim_edge_x("in"), self._trim_edge_x("out"))
+            left = self._track_left()
+            right = left + self._track_span()
+            candidates = [(abs(x - px), name) for name, px in zip(("in", "out"), positions)
+                          if left <= round(px) <= right and abs(x - px) <= self.EDGE]
+            return min(candidates)[1] if candidates else None
         if self.duration <= 0 or not self.trim_enabled:
             return None
         if abs(x - self._x(self.trim_in)) <= self.EDGE:
@@ -726,9 +878,50 @@ class Timeline(QWidget):
             return "out"
         return None
 
+    def _pointer_edge(self, event) -> str | None:
+        return self._hover_edge(event.position(), event.modifiers())
+
+    def _hover_edge(self, pos, modifiers) -> str | None:
+        if self.edge_trim and (pos.y() <= self.MINIMAP_H or modifiers & Qt.KeyboardModifier.AltModifier):
+            return None
+        return self._edge_at(pos.x())
+
+    def _set_trim_hover(self, edge: str | None) -> None:
+        shape = Qt.CursorShape.SizeHorCursor if edge else Qt.CursorShape.ArrowCursor
+        if self.cursor().shape() != shape:
+            self.setCursor(shape)
+        if self.edge_trim and edge != self._trim_hover:
+            self._trim_hover = edge
+            self.update()
+
+    def _set_ruler_alpha(self, value: float) -> None:
+        self._ruler_alpha = value
+        self.update()
+
+    def _fade_ruler(self, visible: bool) -> None:
+        target = float(visible)
+        if self._ruler_fade.endValue() == target:
+            return
+        self._ruler_fade.stop()
+        self._ruler_fade.setStartValue(self._ruler_alpha)
+        self._ruler_fade.setEndValue(target)
+        self._ruler_fade.start()
+
+    def enterEvent(self, event) -> None:
+        if self.hover_ruler:
+            self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self.hover_ruler:
+            self.update()
+        if self.edge_trim and not self._drag and self._pan is None:
+            self._set_trim_hover(None)
+        super().leaveEvent(event)
+
     # --- ruler
     def _frame_label_step(self) -> float:
-        px_per_s = (self.width() - 1) / self._span()
+        px_per_s = self._track_span() / self._span()
         for frames in self.NICE_FRAME_STEPS:
             if frames * self.frame_duration * px_per_s >= self.LABEL_SPACING:
                 return frames * self.frame_duration
@@ -756,7 +949,7 @@ class Timeline(QWidget):
         # T102: timecode — ticks on timecode labels (23.976 counts 24 per second;
         # drop-frame labels follow the clock)
         base, drop = timecode.base_drop(1 / fd)
-        px_per_s = (self.width() - 1) / self._span()
+        px_per_s = self._track_span() / self._span()
         steps = self._tc_steps(base)
         step = next((n for n in steps if n * fd * px_per_s >= self.LABEL_SPACING), steps[-1])
         start = timecode.frame_to_nominal(max(0, math.floor(self.view_start / fd)), base, drop)
@@ -777,46 +970,122 @@ class Timeline(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor(theme.FIELD))
+        left = self._track_left()
+        right = left + self._track_span()
+        if self.hover_ruler:
+            if self.duration <= 0:
+                return
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(theme.V2_TIMELINE))
+            track_bounds = QRectF(0, 9, w, 18)
+            p.drawRoundedRect(track_bounds, 5, 5)
+        else:
+            p.fillRect(self.rect(), QColor(theme.FIELD))
         if self.duration > 0:
-            if self.trim_enabled:
-                x1, x2 = self._x(self.trim_in), self._x(self.trim_out)
-                p.fillRect(QRectF(x1, 0, max(2.0, x2 - x1 + 1), h), QColor(theme.TRIM_RANGE))
-            # T71: when single frames are visible — a short dark tick per frame (like a
-            # pixel grid), under the ruler ticks
-            fd = self.frame_duration
-            px_per_frame = fd * (w - 1) / self._span()
-            if fd > 0 and px_per_frame >= self.FRAME_TICK_PX:
-                tick = QColor(theme.FRAME_TICK)
-                k = max(0, math.floor(self.view_start / fd))
-                while k * fd <= self.view_end + fd:
-                    tx = round(self._x(k * fd))
-                    if 0 <= tx < w:
-                        p.fillRect(QRect(tx, h - 3, 1, 3), tick)
-                    k += 1
-            # ruler: tick at the bottom + label, no minor ticks
-            metrics = p.fontMetrics()
-            baseline = (h + self.MINIMAP_H + metrics.ascent() - metrics.descent()) / 2
-            for t, label in self._ruler_ticks():
-                x = self._x(t)
-                if -metrics.horizontalAdvance("00:00:00:00") <= x <= w:
-                    tx = round(x)
-                    p.fillRect(QRect(tx, h - 5, 1, 5), QColor(theme.RULER))
-                    p.setPen(QColor(theme.DIM))
-                    p.drawText(QPointF(tx + 4, baseline), label)
+            if self.trim_enabled or self.trim_preview is not None:
+                start, end = self.trim_preview or (self.trim_in, self.trim_out)
+                x1, x2 = self._x(start), self._x(end)
+                if self.hover_ruler:
+                    track = QPainterPath()
+                    track.addRoundedRect(track_bounds, 5, 5)
+                    outside = QPainterPath()
+                    if x1 > left:
+                        outside.addRect(QRectF(0, 9, min(w, x1), 18))
+                    if x2 < right:
+                        outside.addRect(QRectF(max(0, x2), 9, w - max(0, x2), 18))
+                    p.save()
+                    p.setClipPath(track.intersected(outside))
+                    p.fillRect(self.rect(), QColor("#141414"))
+                    stripes = QPen(QColor("#1A1A1A"), 12)
+                    stripes.setCapStyle(Qt.PenCapStyle.FlatCap)
+                    p.setPen(stripes)
+                    for start in range(-h, w, 36):
+                        p.drawLine(start, h, start + h, 0)
+                    p.restore()
+                else:
+                    p.fillRect(QRectF(x1, 0, max(2.0, x2 - x1 + 1), h), QColor(theme.TRIM_RANGE))
+            if self.hover_ruler:
+                self._fade_ruler(self.underMouse() or self.is_dragging())
+            opacity = 1.0 if not self.hover_ruler or self.is_zoomed() else self._ruler_alpha
+            if opacity > 0:
+                p.save()
+                p.setOpacity(opacity)
+                # T71: when single frames are visible — a short dark tick per frame (like a
+                # pixel grid), under the ruler ticks
+                fd = self.frame_duration
+                px_per_frame = fd * self._track_span() / self._span()
+                if (not self.hover_ruler or self.is_zoomed()) and px_per_frame >= self.FRAME_TICK_PX:
+                    tick = QColor(theme.V2_FRAME_TICK if self.hover_ruler else theme.FRAME_TICK)
+                    k = max(0, math.floor(self.view_start / fd))
+                    while k * fd <= self.view_end + fd:
+                        tx = round(self._x(k * fd))
+                        if left <= tx <= right:
+                            p.fillRect(QRect(tx, h - 2, 1, 2), tick)
+                        k += 1
+                # ruler: tick at the bottom + label, no minor ticks
+                metrics = p.fontMetrics()
+                baseline = (h + metrics.capHeight()) / 2
+                ruler = QColor(theme.V2_RULER if self.hover_ruler else theme.RULER)
+                label_color = ruler if self.hover_ruler else QColor(theme.DIM)
+                for t, label in self._ruler_ticks():
+                    x = self._x(t)
+                    text_left = left if self.hover_ruler else -metrics.horizontalAdvance("00:00:00:00")
+                    if text_left <= x <= right:
+                        tx = round(x)
+                        p.fillRect(QRect(tx, h - 5, 1, 5), ruler)
+                        if not self.hover_ruler or tx + 4 + metrics.horizontalAdvance(label) <= right:
+                            p.setPen(label_color)
+                            p.drawText(QPointF(tx + 4, baseline), label)
+                p.restore()
+            if self.edge_trim and (self.trim_enabled or self.trim_editable):
+                size = self.TRIM_HANDLE
+                for edge in ("in", "out"):
+                    x = round(self._trim_edge_x(edge))
+                    if not left <= x <= right:
+                        continue
+                    is_in = edge == "in"
+                    if self._drag == edge:
+                        color = "#5C5C5C"
+                    elif self._trim_hover == edge or self.trim_enabled or self.trim_preview is not None:
+                        color = "#4D4D4D"
+                    else:
+                        continue  # the untouched end blends into the track
+                    handle = QRectF(x - size if is_in else x, 9, size, 18)
+                    rounded = handle.adjusted(0, 0, size, 0) if is_in else handle.adjusted(-size, 0, 0, 0)
+                    p.save()
+                    p.setClipRect(handle)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(color))
+                    p.drawRoundedRect(rounded, size, size)
+                    p.restore()
+            zoomed = self.is_zoomed()
             x = round(self._x(self.position))
+            start = 9 if self.hover_ruler and zoomed else 0
             if 0 <= x < w:
-                p.fillRect(QRect(x, 0, 1, h), QColor(theme.PLAYHEAD))
-            # minimap: whole file, visible window, playhead tick
-            scale = (w - 1) / self.duration
-            vx1, vx2 = self.view_start * scale, self.view_end * scale
-            # T112: track and visible-window slider only when the timeline is zoomed;
-            # unzoomed the strip is the timeline background, only the playhead tick stays
-            if self.is_zoomed():
-                p.fillRect(QRect(0, 0, w, self.MINIMAP_H), QColor(theme.MINIMAP_TRACK))
-                p.fillRect(QRectF(vx1, 0, max(2.0, vx2 - vx1 + 1), self.MINIMAP_H),
-                           QColor(theme.MINIMAP_VIEW))
-            p.fillRect(QRect(round(self.position * scale), 0, 1, self.MINIMAP_H + 1), QColor(theme.PLAYHEAD))
+                p.fillRect(QRect(x, start, 1, h - start), QColor(theme.V2_PLAYHEAD if self.hover_ruler else theme.PLAYHEAD))
+            scale = self._track_span() / self.duration
+            fading = self._minimap_fade.state() == QVariantAnimation.State.Running
+            p.save()
+            if fading:
+                p.setOpacity(self._minimap_fade.currentValue())
+            if zoomed or fading:
+                view_start, view_end = self._minimap_fade_view if fading else (self.view_start, self.view_end)
+                vx1, vx2 = left + view_start * scale, left + view_end * scale
+                top, thickness = (3, 3) if self.hover_ruler else (0, self.MINIMAP_H)
+                p.setPen(Qt.PenStyle.NoPen)
+                if not self.hover_ruler:
+                    p.setBrush(QColor(theme.MINIMAP_TRACK))
+                    p.drawRoundedRect(QRectF(left, top, right - left + 1, thickness),
+                                      thickness / 2, thickness / 2)
+                width = min(right - left + 1, max(4 if self.hover_ruler else 2, vx2 - vx1 + 1))
+                start = max(left, min(right + 1 - width, (vx1 + vx2 + 1 - width) / 2))
+                p.setBrush(QColor(theme.V2_MINIMAP if self.hover_ruler else theme.MINIMAP_VIEW))
+                p.drawRoundedRect(QRectF(start, top, width, thickness), thickness / 2, thickness / 2)
+            if not self.hover_ruler or zoomed or fading:
+                p.fillRect(QRect(round(left + self.position * scale), 0, 1, 9 if self.hover_ruler else self.MINIMAP_H + 1),
+                           QColor(theme.V2_PLAYHEAD if self.hover_ruler else theme.PLAYHEAD))
+            p.restore()
         p.end()
 
     # --- zoom / pan
@@ -829,7 +1098,7 @@ class Timeline(QWidget):
             anchor = self._t(x)
             span = self._span() / (self.ZOOM_STEP ** (dy / 120))
             span = max(self._min_span(), min(self.duration, span))
-            self._set_view(anchor - x / max(1, self.width() - 1) * span, span)
+            self._set_view(anchor - (x - self._track_left()) / self._track_span() * span, span)
         elif dx:   # horizontal wheel / trackpad → pan
             self._set_view(self.view_start - dx / 120 * self._span() * 0.1, self._span())
         event.accept()
@@ -849,13 +1118,22 @@ class Timeline(QWidget):
         self._moved = False
         self.fine, self._fine_anchor, self._park_x = False, None, None
         if (event.modifiers() & Qt.KeyboardModifier.ControlModifier and self.trim_enabled
-                and self.trim_out > self.trim_in):
+                and self.trim_out > self.trim_in and (not self.edge_trim or self.trim_editable)):
             # T51: Ctrl+Drag anywhere moves the Trim range as a whole (a click does nothing)
             self._drag = "range"
             self._range0 = (self.trim_in, self.trim_out)
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
-        self._drag = self._edge_at(x) or "seek"
+        self._drag = self._pointer_edge(event) or "seek"
+        if self.edge_trim and self._drag in ("in", "out"):
+            self._trim_grab_offset = x - self._trim_edge_x(self._drag)
+        else:
+            self._trim_grab_offset = 0.0
+        self._inactive_edge_press = self.edge_trim and not self.trim_enabled and self._drag != "seek"
+        if self.hover_ruler:
+            self.update()
+        if self.edge_trim:
+            self._set_trim_hover(None if self._drag == "seek" else self._drag)
         if self._drag == "seek" and event.modifiers() & Qt.KeyboardModifier.AltModifier:
             # Alt+press: frame scrub from where the playhead is — no jump to the cursor
             self.fine, self._fine_anchor, self._moved = True, (x, self.position), True
@@ -871,11 +1149,10 @@ class Timeline(QWidget):
         x = event.position().x()
         if self._pan is not None:
             press_x, start = self._pan
-            self._set_view(start - (x - press_x) / max(1, self.width() - 1) * self._span(), self._span())
+            self._set_view(start - (x - press_x) / self._track_span() * self._span(), self._span())
             return
         if not self._drag:
-            edge = self._edge_at(x)
-            self.setCursor(Qt.CursorShape.SizeHorCursor if edge else Qt.CursorShape.ArrowCursor)
+            self._set_trim_hover(self._pointer_edge(event))
             return
         alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier) and self._drag == "seek"
         if alt and self._fine_anchor is None:
@@ -914,12 +1191,20 @@ class Timeline(QWidget):
             return
         if self._fine_anchor is not None:
             self._end_fine()
-        if self._moved:
+        x = event.position().x()
+        if self._moved or (self._inactive_edge_press and abs(x - self._press_x) >= self.DRAG_START):
             if self._fine_anchor is not None or self._park_x is not None:
                 self.seek_requested.emit(self.position, True)     # the frame found with Alt
             else:
-                self._apply(event.position().x(), final=True)
-        if self._drag == "range":
+                self._apply(x, final=True)
+        elif self._inactive_edge_press:
+            self.inactive_edge_clicked.emit()
+        self._inactive_edge_press = False
+        if self.edge_trim:
+            self._set_trim_hover(self._pointer_edge(event) if self.rect().contains(
+                event.position().toPoint()) else None)
+            self.update()
+        elif self._drag == "range":
             self.setCursor(Qt.CursorShape.SizeHorCursor if self._edge_at(event.position().x())
                            else Qt.CursorShape.ArrowCursor)
         self._drag = None
@@ -952,14 +1237,14 @@ class Timeline(QWidget):
             return float(self.mapFromGlobal(QCursor.pos()).x())
         self._warp_origin = None
         QApplication.restoreOverrideCursor()
-        x = max(0.0, min(float(self.width() - 1), self._x(self.position)))
+        x = max(0.0, min(float(self._track_left() + self._track_span()), self._x(self.position)))
         QCursor.setPos(self.mapToGlobal(QPoint(round(x), self.height() // 2)))
         return x
 
     def _apply(self, x: float, final: bool) -> None:
         if self._drag == "range":
             t_in, t_out = self._range0
-            dt = (x - self._press_x) / max(1, self.width() - 1) * self._span()
+            dt = (x - self._press_x) / self._track_span() * self._span()
             new_in = max(0.0, min(self.duration - (t_out - t_in), t_in + dt))
             self.range_moved.emit(new_in, final)
             return
@@ -968,11 +1253,13 @@ class Timeline(QWidget):
             t = anchor_t + round(x - anchor_x) * self.frame_duration
             t = max(0.0, min(self.duration, t))
         else:
-            t = self._t(x)
+            t = self._t(x - self._trim_grab_offset)
         if self._drag == "seek":
             self.position = t
             self.update()
             self.seek_requested.emit(t, final)
+        elif self._inactive_edge_press:
+            self.inactive_edge_dragged.emit(self._drag, t, final)
         elif self._drag == "in":
             self.in_dragged.emit(t)
             self.edge_preview.emit(self.trim_in, final)
@@ -991,6 +1278,16 @@ def _glyph_font() -> str:
     return next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), "")
 
 
+class _PopoverClose(QPushButton):
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        size = theme.CAPTION_GLYPH_SIZE
+        target = QRect((self.width() - size) // 2, (self.height() - size) // 2, size, size)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(target, theme.caption_glyph("close", self.underMouse()))
+
+
 class Popover(QFrame):
     """Floating panel (Settings, Hotkeys). A click outside doesn't close it (only menus
     close that way); ✕, Esc or its own hotkey (`toggle_keys`) do. T56 (B2): not modal —
@@ -998,6 +1295,8 @@ class Popover(QFrame):
     owned window, so it stays above the main window."""
 
     CLOSE = 20
+    V2_WIDTH = 252
+    V2_BAR_HEIGHT = 31
     toggle_keys: tuple[str, ...] = ()       # e.g. ("Ctrl+K",) — the key that opened it
     toggle_scan: int | None = None          # physical key (scan code) with Ctrl, e.g. /
     QUIT_KEY = "Ctrl+Q"                     # fixed (MENU_SHORTCUTS), not remappable
@@ -1018,22 +1317,32 @@ class Popover(QFrame):
         outer.setContentsMargins(0, 0, 0, 0)
         self.panel = QFrame()
         self.panel.setObjectName("Panel")
+        self.v2 = getattr(parent, "_v2_layout", False)
+        self.panel.setProperty("v2Popover", self.v2)
         outer.addWidget(self.panel)
         self.body = QVBoxLayout(self.panel)
-        self.body.setContentsMargins(theme.GAP2, 12, theme.GAP2, theme.GAP2)
+        if self.v2:
+            self.setFixedWidth(self.V2_WIDTH)
+            self.body.setContentsMargins(0, 0, 0, 8)
+        else:
+            self.body.setContentsMargins(theme.GAP2, 12, theme.GAP2, theme.GAP2)
         self.body.setSpacing(6)
         # 12.9: title centred, ✕ on its line at the right (title colour, lighter on hover)
         header = dim_label(title)
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
+        row.setContentsMargins(8 if self.v2 else 0, 0, 8 if self.v2 else 0, 0)
         row.setSpacing(0)
-        close = QPushButton("\uE8BB" if _glyph_font() else "✕")
+        close = (_PopoverClose if self.v2 else QPushButton)("\uE8BB" if _glyph_font() else "✕")
         close.setObjectName("PopoverClose")
         close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.setFixedSize(self.CLOSE, self.CLOSE)
-        if _glyph_font():
+        if self.v2:
+            close.setText("")
+            close.setAccessibleName("Close")
+            header.setFixedHeight(self.V2_BAR_HEIGHT)
+        elif _glyph_font():
             font = QFont(_glyph_font())
             font.setPixelSize(12)
             close.setFont(font)
@@ -1041,8 +1350,32 @@ class Popover(QFrame):
         row.addSpacing(self.CLOSE)                 # keeps the title in the middle
         row.addWidget(header, 1)
         row.addWidget(close, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.body.addLayout(row)
-        self.body.addSpacing(10)
+        if self.v2:
+            title_bar = QWidget(self.panel)
+            title_bar.setLayout(row)
+            title_bar.setFixedHeight(self.V2_BAR_HEIGHT)
+            self.body.addWidget(title_bar)
+            self.body.setSpacing(0)
+            line = QFrame()
+            line.setObjectName("PopoverDivider")
+            line.setFixedHeight(1)
+            self.body.addWidget(line)
+        else:
+            self.body.addLayout(row)
+            self.body.addSpacing(10)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        for child in self.findChildren(QWidget):
+            child.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.RightButton
+                and isinstance(obj, QWidget) and obj.window() is self):
+            self.mousePressEvent(event)
+            return event.isAccepted()
+        return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         combo = portable_combo(event)
@@ -1066,6 +1399,8 @@ class Popover(QFrame):
                 and self._drag is None:
             self._drag = (event.button(),
                           event.globalPosition().toPoint() - self.frameGeometry().topLeft())
+            if event.button() == Qt.MouseButton.RightButton:
+                self.grabMouse()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -1082,6 +1417,8 @@ class Popover(QFrame):
     def mouseReleaseEvent(self, event) -> None:
         if self._drag is not None and event.button() == self._drag[0]:
             self._drag = None
+            if QWidget.mouseGrabber() is self:
+                self.releaseMouse()
             self._remember()
             event.accept()
             return
@@ -1097,6 +1434,13 @@ class Popover(QFrame):
     def _anchor_center(self) -> QPoint:
         a = self._anchor
         return a.mapToGlobal(a.rect().center())
+
+    def _popup_screen(self, widget: QWidget):
+        center = widget.mapToGlobal(widget.rect().center())
+        offset = self.config.popover_offset(self.pos_name) if self.config is not None else None
+        if offset is not None:
+            center += QPoint(*offset)
+        return QApplication.screenAt(center) or widget.screen()
 
     def popup_over(self, widget: QWidget) -> None:
         """Centred over `widget`; once dragged — at the same offset from its centre
@@ -1125,7 +1469,6 @@ class Toast(QFrame):
 
     def __init__(self, parent: QWidget, *, native_overlay: bool = False):
         super().__init__(parent)
-        self._native_overlay = native_overlay
         if native_overlay:
             # DWM composites the rounded corners directly over the native video.
             self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
@@ -1148,25 +1491,25 @@ class Toast(QFrame):
         self.hide()
 
     def paintEvent(self, event):
-        if not self._native_overlay:
-            super().paintEvent(event)
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QColor(theme.STROKE))
-        painter.setBrush(QColor(theme.BUTTON))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
-                                theme.RADIUS, theme.RADIUS)
+        with QPainter(self) as painter:
+            theme.draw_bubble(painter, self.rect())
 
     def show_message(self, text: str, action: bool, error: bool = False, ms: int = 6000) -> None:
         self.label.setText(text)
         self.label.setStyleSheet(f"color: {theme.ERROR_FG};" if error else "")
         self.action.setVisible(action)
+        self.layout().setContentsMargins(12, 6, 6 if action else 12, 6)
         self.adjustSize()
         self.reposition()
         self.show()
-        self.raise_()
+        self.raise_above_video()
         self._timer.start(ms)
+
+    def raise_above_video(self) -> None:
+        if not self.isWindow() or not win_frame.ENABLED:
+            self.raise_()
+        elif self.isVisible() and QApplication.activePopupWidget() is None:
+            win_frame.raise_without_owner(self.winId())
 
     def reposition(self) -> None:
         parent = self.parentWidget()

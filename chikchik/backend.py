@@ -278,6 +278,8 @@ class ExportJob:
     kind: str = "mp4"                 # mp4 | copy | gif | png | prores (T46)
     start_number: int = 0             # PNG only: number of the first frame (source frame of In)
     palette: Path | None = None       # GIF only: temporary palette next to the output
+    output_size: tuple[int, int] | None = None  # Explicit W mode
+    requested_width: int | None = None         # W before clamping to export geometry
 
 
 # ------------------------------------------------------------- helpers
@@ -639,7 +641,8 @@ def to_rgb(info: MediaInfo, pix_fmt: str) -> list[str]:
 
 def video_filters(info: MediaInfo, crop: CropRect | None, scale: float = 1.0,
                   fps: float | None = None, gif: bool = False,
-                  keep_alpha: bool = False) -> tuple[list[str], list[str], str]:
+                  keep_alpha: bool = False, *,
+                  output_size: tuple[int, int] | None = None) -> tuple[list[str], list[str], str]:
     """Return (filters, color tag args, warning). `keep_alpha` — PNG and Copy Frame keep
     transparency; .mp4/.gif get it over black."""
     filters: list[str] = []
@@ -652,9 +655,9 @@ def video_filters(info: MediaInfo, crop: CropRect | None, scale: float = 1.0,
         filters.append(f"fps={format_fps(fps)}")   # first: fewer frames for everything after
     if crop:
         filters.append(f"crop={crop.width}:{crop.height}:{crop.x}:{crop.y}")
-    if scale != 1.0:
+    if output_size is not None or scale != 1.0:
         base_w, base_h = (crop.width, crop.height) if crop else (info.width, info.height)
-        width, height = scaled_size(base_w, base_h, scale)
+        width, height = output_size or scaled_size(base_w, base_h, scale)
         filters.append(f"scale={width}:{height}:flags=lanczos")
 
     warning = ""
@@ -698,7 +701,7 @@ PRORES_PROFILES = {"proxy": 0, "lt": 1, "standard": 2, "hq": 3, "4444": 4, "xq":
 
 
 def prores_args(info: MediaInfo, crop: CropRect | None, scale: float,
-                fps: float | None) -> list[str]:
+                fps: float | None, *, output_size: tuple[int, int] | None = None) -> list[str]:
     """T46: re-encode into the source's ProRes profile. 4444 / XQ keep 4:4:4 and alpha
     (prores_ks takes 10-bit); 422 profiles need an even width."""
     profile = PRORES_PROFILES.get(info.profile.lower(), 3)
@@ -708,9 +711,9 @@ def prores_args(info: MediaInfo, crop: CropRect | None, scale: float,
         filters.append(f"fps={format_fps(fps)}")
     if crop:
         filters.append(f"crop={crop.width}:{crop.height}:{crop.x}:{crop.y}")
-    if scale != 1.0:
+    if output_size is not None or scale != 1.0:
         base_w, base_h = (crop.width, crop.height) if crop else (info.width, info.height)
-        width, height = scaled_size(base_w, base_h, scale)
+        width, height = output_size or scaled_size(base_w, base_h, scale)
         filters.append(f"scale={width}:{height}:flags=lanczos")
     pix_fmt = ("yuva444p10le" if info.alpha else "yuv444p10le") if four44 else "yuv422p10le"
     filters.append(f"format={pix_fmt}")
@@ -730,7 +733,7 @@ def build_ffmpeg_command(job: ExportJob) -> tuple[list[str], str]:
         raise RuntimeError("Out must be later than In")
     if job.fast and job.crop is not None:
         raise RuntimeError("Crop is not possible in Copy mode")
-    if job.fast and job.scale != 1.0:
+    if job.fast and (job.scale != 1.0 or job.output_size is not None):
         raise RuntimeError("Scale is not possible in Copy mode")
     if job.fast and job.fps:
         raise RuntimeError("Changing fps is not possible in Copy mode")
@@ -758,7 +761,8 @@ def build_ffmpeg_command(job: ExportJob) -> tuple[list[str], str]:
     suffix = job.final_output.suffix.lower()
 
     if job.kind == "prores":
-        command += [*prores_args(job.info, job.crop, job.scale, job.fps),
+        command += [*prores_args(job.info, job.crop, job.scale, job.fps,
+                                 output_size=job.output_size),
                     "-c:a", "copy", "-map_metadata", "0", "-map_chapters", "-1"]
     elif job.fast:
         if suffix == ".mkv" and job.subtitle is not None:
@@ -775,7 +779,8 @@ def build_ffmpeg_command(job: ExportJob) -> tuple[list[str], str]:
             "-ignore_unknown",
         ]
     else:
-        filters, tags, warning = video_filters(job.info, job.crop, job.scale, job.fps)
+        filters, tags, warning = video_filters(
+            job.info, job.crop, job.scale, job.fps, output_size=job.output_size)
         channels = job.audio.channels if job.audio else 2
         command += [
             "-vf", ",".join(filters),
@@ -825,7 +830,8 @@ def build_gif_commands(job: ExportJob) -> tuple[list[list[str]], str]:
         raise RuntimeError("Out must be later than In")
     if job.palette is None:
         raise RuntimeError("No palette path for the GIF export")
-    filters, _tags, warning = video_filters(job.info, job.crop, job.scale, job.fps, gif=True)
+    filters, _tags, warning = video_filters(
+        job.info, job.crop, job.scale, job.fps, gif=True, output_size=job.output_size)
     if not job.info.alpha and not job.info.hdr:
         filters += to_rgb(job.info, "rgb24")     # palettegen works in RGB: right matrix first
     chain = ",".join(filters) if filters else "null"
@@ -859,7 +865,7 @@ def build_png_command(job: ExportJob) -> tuple[list[str], str]:
     if job.duration <= 0:
         raise RuntimeError("Out must be later than In")
     filters, _tags, warning = video_filters(job.info, job.crop, job.scale, job.fps, gif=True,
-                                            keep_alpha=True)
+                                            keep_alpha=True, output_size=job.output_size)
     filters += to_rgb(job.info, "rgba" if job.info.alpha else "rgb24")
     command = [
         executable("ffmpeg"), "-hide_banner", "-nostdin", "-loglevel", "error",
@@ -876,9 +882,11 @@ def build_png_command(job: ExportJob) -> tuple[list[str], str]:
 
 
 def build_frame_command(source: Path, info: MediaInfo, time: float,
-                        crop: CropRect | None, scale: float) -> list[str]:
+                        crop: CropRect | None, scale: float, *,
+                        output_size: tuple[int, int] | None = None) -> list[str]:
     """T19a: one exact frame as PNG on stdout (Copy Frame)."""
-    filters, _tags, _warning = video_filters(info, crop, scale, None, gif=True, keep_alpha=True)
+    filters, _tags, _warning = video_filters(
+        info, crop, scale, None, gif=True, keep_alpha=True, output_size=output_size)
     filters += to_rgb(info, "rgba" if info.alpha else "rgb24")
     if info.sequence is not None:          # T36: the frame's own file
         total = len(info.sequence.files)

@@ -78,6 +78,7 @@ python -m PyInstaller ^
     --name ChikChik ^
     --add-data "assets\fonts;fonts" ^
     --add-data "assets\icons\icon.ico;." ^
+    --add-data "assets\icons\v2;icons/v2" ^
     --icon assets\icons\icon.ico ^
     app.py
 if errorlevel 1 goto error

@@ -162,6 +162,7 @@ def main() -> int:
         nonlocal uncloaked
         if not uncloaked:
             uncloaked = True
+            window.prepare_window_reveal()
             if USE_D3D11 or flush:      # T91: wait until DWM has composed the swapped frame (≤ 1 vsync)
                 theme.dwm_flush()
                 startup_log.mark("DwmFlush before uncloak")
