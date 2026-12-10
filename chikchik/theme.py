@@ -392,6 +392,7 @@ QFrame#Panel {{
     border-radius: {RADIUS}px;
 }}
 QFrame#Panel[v2Popover="true"] {{ border-radius: 12px; }}
+QFrame#Panel[hotkeysPanel="true"], QWidget#HotkeysContent {{ background: {WINDOW}; }}
 QScrollArea#PopoverScroll, QWidget#SettingsContent {{ border: 0; background: transparent; }}
 QFrame#PopoverDivider {{ background: {STROKE}; }}
 QPushButton#PopoverFooterButton {{ background: transparent; }}

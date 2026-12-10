@@ -604,6 +604,8 @@ class HotkeysPopover(Popover):
         label_col = 1 if self.v2 else 0
         key_col = label_col + 1
         if self.v2:
+            self.panel.setProperty("hotkeysPanel", True)
+            content.setObjectName("HotkeysContent")
             grid.setHorizontalSpacing(0)
             grid.setColumnMinimumWidth(0, 12)
             grid.setColumnMinimumWidth(3, 15)
@@ -627,8 +629,8 @@ class HotkeysPopover(Popover):
                     pad = self.LINE_AIR - row_spacing
                     lay.setContentsMargins(0, pad, 0, pad)
                 line = QFrame()
+                line.setObjectName("PopoverDivider")
                 line.setFixedHeight(1)
-                line.setStyleSheet(f"background: {theme.STROKE};")
                 lay.addWidget(line)
                 grid.addWidget(gap, row, 0, 1, 4 if self.v2 else 2)
                 row += 1
