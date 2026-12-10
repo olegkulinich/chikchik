@@ -604,7 +604,6 @@ class HotkeysPopover(Popover):
         label_col = 1 if self.v2 else 0
         key_col = label_col + 1
         if self.v2:
-            self.panel.setProperty("hotkeysPanel", True)
             content.setObjectName("HotkeysContent")
             grid.setHorizontalSpacing(0)
             grid.setColumnMinimumWidth(0, 12)
