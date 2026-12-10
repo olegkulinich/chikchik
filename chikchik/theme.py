@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPainter, QPainterPath, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 # Colors
@@ -27,8 +28,20 @@ MINIMAP_VIEW = DIM    # timeline minimap: visible window
 RULER = DIM               # timeline ruler ticks
 FRAME_TICK = "#3D3D3D"    # T71: per-frame ticks when zoomed in (darker, shorter)
 VIDEO_BG = "#000000"
-CROP = "#00F0FF"      # bright cyan — inverse of the red playhead
-CROP_HANDLE = "#FFFFFF"   # T108: corner handle fill (stroke = CROP)
+V2_EMPTY = "#2A2A2A"
+V2_BUTTON_ACCENT = "#7CC4F8"
+V2_BUTTON_ACTIVE = "#353C54"
+V2_EXPORT_PROGRESS_TRACK = "#383838"
+V2_EXPORT_PROGRESS_TEXT = "#EBEBEB"
+EXPORT_PROGRESS_FILL = "#0C8CE9"
+V2_CROP = "#0C8CE9"
+CROP = "#00F0FF"
+CROP_HANDLE = "#FFFFFF"
+V2_TIMELINE = "#383838"
+V2_RULER = "#949494"
+V2_FRAME_TICK = "#666666"
+V2_MINIMAP = "#545454"
+V2_PLAYHEAD = "#349CEC"
 PLAYHEAD = "#FF2A2A"
 HOVER_EDGE = "#D9D9D9"
 TRIM_RANGE = ACTIVE   # same teal as the active Crop button
@@ -40,15 +53,102 @@ GAP = 8
 HGAP = 6     # between buttons/fields in a row
 GAP2 = 16
 FONT_PX = 12
+PILL_RADIUS = 18
+PILL_FILL = "#2C2C2C"
+PILL_BORDER = "#3B3B3B"
+CAPTION_GLYPH_SIZE = 10
+
+_CAPTION_GLYPHS = {
+    "minimize": (
+        "..........", "..........", "..........", "..........", "+########+",
+        "..........", "..........", "..........", "..........", "..........",
+    ),
+    "maximize": (
+        "+########+",
+        "#........#",
+        "#........#",
+        "#........#",
+        "#........#",
+        "#........#",
+        "#........#",
+        "#........#",
+        "#........#",
+        "+########+",
+    ),
+    "restore": (
+        "..########",
+        "..#......#",
+        "########.#",
+        "#......#.#",
+        "#......#.#",
+        "#......#.#",
+        "#......#.#",
+        "#......###",
+        "#......#..",
+        "########..",
+    ),
+}
+_CAPTION_ALPHA = {".": 0, "+": 165, "#": 255}
 
 FONT_FAMILY = "Inter"
 EMOJI_FAMILY = "Segoe UI Emoji" if sys.platform == "win32" else "Noto Color Emoji"
+
+
+@lru_cache(maxsize=8)
+def caption_glyph(name: str, hovered: bool) -> QImage:
+    size = CAPTION_GLYPH_SIZE
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    ink = QColor("#FFFFFF" if hovered else "#949494")
+    for y in range(size):
+        for x in range(size):
+            if name == "close":
+                # Equal coverage on the two diagonals and at all four tips.
+                distance = min(abs(x - y), abs(x + y - (size - 1)))
+                alpha = (245, 56)[distance] if distance < 2 else 0
+                if x in (0, size - 1) and y in (0, size - 1):
+                    alpha = 178
+            else:
+                alpha = _CAPTION_ALPHA[_CAPTION_GLYPHS[name][y][x]]
+            ink.setAlpha(alpha)
+            image.setPixelColor(x, y, ink)
+    return image
+
+
+def pill_path(rect, inset=0) -> QPainterPath:
+    path = QPainterPath()
+    radius = PILL_RADIUS - inset
+    path.addRoundedRect(QRectF(rect).adjusted(inset, inset, -inset, -inset), radius, radius)
+    return path
+
+
+def pill_interior(rect) -> QRegion:
+    # Leave the stroke and the antialiased edge to the translucent overlay.
+    return QRegion(pill_path(rect, 2).toFillPolygon().toPolygon())
+
+
+def draw_bubble(painter: QPainter, rect, *, radius: float | None = None) -> None:
+    bounds = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
+    if radius is None:
+        radius = min(bounds.width(), bounds.height()) / 2
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QColor(STROKE))
+    painter.setBrush(QColor(BUTTON))
+    painter.drawRoundedRect(bounds, radius, radius)
 
 
 def asset_path(source_path: str, bundled_path: str | None = None) -> Path:
     if hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS) / (bundled_path or source_path)
     return Path(__file__).resolve().parent.parent / "assets" / source_path
+
+
+def v2_icon(name: str, *, checkable: bool = False) -> QIcon:
+    icon = QIcon(str(asset_path(f"icons/v2/{name}.svg")))
+    if checkable:
+        icon.addFile(str(asset_path(f"icons/v2/{name}-active.svg")),
+                     mode=QIcon.Mode.Normal, state=QIcon.State.On)
+    return icon
 
 
 def load_fonts(app: QApplication) -> None:
@@ -60,6 +160,7 @@ def load_fonts(app: QApplication) -> None:
             families += QFontDatabase.applicationFontFamilies(font_id)
     FONT_FAMILY = families[0] if families else "Segoe UI"
     font = QFont(FONT_FAMILY)
+    font.setWeight(QFont.Weight.Medium)
     font.setPixelSize(FONT_PX)
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     app.setFont(font)
@@ -154,6 +255,7 @@ def stylesheet() -> str:
 * {{
     font-family: "{FONT_FAMILY}";
     font-size: {FONT_PX}px;
+    font-weight: 500;
     color: {TEXT};
     outline: none;
 }}
@@ -164,7 +266,7 @@ QLabel[dim="true"] {{ color: {DIM}; }}
 QPushButton {{
     background: {BUTTON};
     border: none;
-    border-radius: {RADIUS}px;
+    border-radius: 12px;
     padding: 0 10px;
     min-height: {H}px; max-height: {H}px;
 }}
@@ -183,34 +285,65 @@ QPushButton[seg="true"]:checked:disabled {{ color: {DIM}; background: {ACTIVE}; 
 QPushButton[keycap="true"] {{ background: {FIELD}; color: {TEXT}; padding: 0 8px; }}
 QPushButton[keycap="true"][empty="true"] {{ color: {DIM}; }}
 QWidget#Panels[overlay="true"] {{ background: {WINDOW}; }}
-QWidget#FloatingTool {{ background: {WINDOW}; border-radius: 6px; }}
+QWidget#FloatingTool {{ background: {PILL_FILL}; border: 1px solid {PILL_BORDER}; border-radius: {PILL_RADIUS}px; }}
+QPushButton#V2Clear {{ background: transparent; padding: 0; border-radius: 12px; }}
+QPushButton#V2Clear:hover:enabled {{ background: transparent; }}
+QPushButton#V2TitleTool {{ background: transparent; padding: 0; border-radius: 12px; }}
+QPushButton#V2TitleTool:hover:enabled:!checked,
+QPushButton#V2TitleTool[hovered="true"]:enabled:!checked {{ background: {BUTTON_HOVER}; }}
+QPushButton#V2TitleTool:checked {{ background: {V2_BUTTON_ACTIVE}; }}
 QWidget#TitleStrip {{ background: {WINDOW}; }}
 QPushButton#TitleButton, QPushButton#TitleClose {{
     background: transparent; border: none; border-radius: 0; padding: 0; color: {DIM};
     min-height: 32px; max-height: 32px;
 }}
-QPushButton#TitleButton:hover {{ background: {BUTTON_HOVER}; color: {TEXT}; }}
-QPushButton#TitleClose:hover {{ background: #C42B1C; color: #FFFFFF; }}
+QPushButton#TitleButton:hover, QPushButton#TitleButton[hovered="true"] {{ background: {BUTTON_HOVER}; color: {TEXT}; }}
+QPushButton#TitleClose:hover, QPushButton#TitleClose[hovered="true"] {{ background: #C42B1C; color: #FFFFFF; }}
 QPushButton#RecentRemove {{ background: transparent; border: none; color: {DIM}; padding: 0;
     min-height: 20px; max-height: 20px; }}
-QPushButton#RecentRemove:hover {{ background: {ACTIVE_HOVER}; color: {TEXT}; }}
+QPushButton#RecentRemove:hover {{ background: transparent; color: #FFFFFF; }}
+QPushButton#RecentFolder {{ background: transparent; color: {TEXT}; padding: 0; }}
+QPushButton#RecentFolder:hover {{ background: transparent; }}
+QPushButton#RecentFolder:hover QLabel {{ color: #FFFFFF; }}
 QPushButton#WindowRecents, QPushButton#WindowPlay, QPushButton#WindowLoop, QPushButton#EmptyOpen {{
     background: transparent;
 }}
 QPushButton#WindowPlay, QPushButton#WindowLoop, QPushButton#EmptyOpen {{ padding: 0; }}
 QPushButton#WindowRecents {{ color: {TEXT}; }}
-QPushButton#WindowPlay:hover, QPushButton#WindowLoop:hover,
+QPushButton#WindowLoop:hover:enabled:!checked,
+QPushButton#WindowLoop[hovered="true"]:enabled:!checked,
+QPushButton#EmptyOpen[hovered="true"]:enabled,
 QPushButton#EmptyOpen:hover {{ background: {BUTTON_HOVER}; }}
-QPushButton#WindowLoop:checked {{ background: {ACTIVE}; }}
+QPushButton#WindowLoop:checked {{ background: {V2_BUTTON_ACTIVE}; }}
+QPushButton#WindowLoop:checked:disabled {{ background: {BUTTON_HOVER}; }}
+QPushButton#WindowPlay:hover, QPushButton#WindowPlay:checked {{ background: transparent; }}
 QPushButton#WindowRecents:disabled {{ color: {DIM}; background: transparent; }}
 QPushButton#WindowRecents[hovered="true"]:enabled,
 QPushButton#WindowRecents[popupOpen="true"]:enabled, QPushButton#WindowRecents:pressed {{
     background: {BUTTON_HOVER};
 }}
 QPushButton#EmptyOpen {{ min-height: 40px; max-height: 40px; }}
-QWidget#WindowTransport {{ border-top: 1px solid {BUTTON}; }}
-QPushButton#WindowExport:enabled {{ background: #087fc8; color: #fff; }}
-QPushButton#WindowExport:enabled:hover {{ background: #1397e7; }}
+QWidget#WindowTransport, QWidget#WindowTitle {{ background: #2C2C2C; }}
+QWidget#FloatingTool QFrame#Field {{ background: {V2_TIMELINE}; }}
+QWidget#FloatingTool QFrame#Field[error="true"] {{ background: {ERROR_BG}; }}
+QWidget#FloatingTool QPushButton[exportChoice="true"] {{ padding: 0 6px; text-align: left; }}
+QWidget#FloatingTool QPushButton[exportChoice="true"][popupOpen="true"] {{ background: {BUTTON_HOVER}; }}
+QWidget#WindowTransport QPushButton#ExportSettings {{
+    color: #949494; font-size: 10px; padding: 0 6px; border-radius: 12px;
+}}
+QWidget#WindowTransport QPushButton#ExportSettings:checked {{ color: {V2_BUTTON_ACCENT}; }}
+QWidget#WindowTransport {{ border-top: 1px solid #3B3B3B; }}
+QWidget#WindowTransport[emptyCanvas="true"], QWidget#WindowTitle[emptyCanvas="true"],
+QWidget#TitleStrip[emptyCanvas="true"] {{ background: {V2_EMPTY}; border: none; }}
+QWidget#WindowTransport QPushButton#WindowExport {{ padding: 0 6px; }}
+QWidget#WindowTransport QPushButton#WindowExport,
+QWidget#WindowTransport QPushButton#ExportSettings {{ background: transparent; }}
+QWidget#WindowTransport QPushButton#WindowExport:hover:enabled,
+QWidget#WindowTransport QPushButton#WindowExport[hovered="true"]:enabled,
+QWidget#WindowTransport QPushButton#ExportSettings[hovered="true"]:enabled:!checked,
+QWidget#WindowTransport QPushButton#ExportSettings:hover:enabled:!checked {{ background: {BUTTON_HOVER}; }}
+QWidget#WindowTransport QPushButton#ExportSettings:checked {{ background: {V2_BUTTON_ACTIVE}; }}
+QFrame#Field[windowTime="true"] {{ background: {V2_TIMELINE}; border-radius: 12px; }}
 QPushButton#PopoverClose {{ background: transparent; border: none; color: {DIM}; padding: 0;
     min-width: 20px; max-width: 20px; min-height: 20px; max-height: 20px; }}
 QPushButton#PopoverClose:hover {{ background: transparent; color: {TEXT}; }}
@@ -219,6 +352,9 @@ QScrollBar:vertical {{ background: transparent; width: 4px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {BUTTON_HOVER}; border-radius: 2px; min-height: 24px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+QPushButton[keycap="true"][v2Keycap="true"] {{
+    min-height: 28px; max-height: 28px; padding: 0;
+}}
 QPushButton[keycap="true"]:hover {{ background: {FIELD}; color: {TEXT}; }}
 QPushButton[keycap="true"][capturing="true"] {{ background: {ACTIVE}; color: {TEXT}; }}
 QPushButton[keycap="true"][error="true"] {{ background: {ERROR_BG}; color: {ERROR_FG}; }}
@@ -228,10 +364,15 @@ QPushButton[keycap="true"][error="true"] {{ background: {ERROR_BG}; color: {ERRO
 QFrame#Field {{
     background: {FIELD};
     border: none;
-    border-radius: {RADIUS}px;
+    border-radius: 12px;
 }}
 QFrame#Field[error="true"] {{ background: {ERROR_BG}; }}
-QFrame#Field[focusOutline="true"][editing="true"] {{ border: 1px solid {HOVER_EDGE}; }}
+/* Match the idle outline to the fill so rounded fields color the full 24 px.
+   The border width stays constant when editing. */
+QFrame#Field[focusOutline="true"] {{ border: 1px solid {V2_TIMELINE}; }}
+QFrame#Field[focusOutline="true"][error="true"] {{ border-color: {ERROR_BG}; }}
+QFrame#Field[focusOutline="true"][editing="true"] {{ border-color: #404040; }}
+QFrame#Field[focusOutline="true"] QLineEdit {{ selection-background-color: #506199; }}
 QFrame#Field[seg="first"] {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
 QFrame#Field[seg="mid"] {{ border-radius: 0; }}
 QFrame#Field[seg="last"] {{ border-top-left-radius: 0; border-bottom-left-radius: 0; }}
@@ -247,11 +388,29 @@ QFrame#Panel {{
     border: 1px solid {STROKE};
     border-radius: {RADIUS}px;
 }}
-QFrame#Toast {{
-    background: {BUTTON};
-    border: 1px solid {STROKE};
-    border-radius: {RADIUS}px;
+QFrame#Panel[v2Popover="true"] {{ border-radius: 12px; }}
+QScrollArea#PopoverScroll, QWidget#SettingsContent {{ border: 0; background: transparent; }}
+QFrame#PopoverDivider {{ background: {STROKE}; }}
+QPushButton#PopoverFooterButton {{ background: transparent; }}
+QPushButton#PopoverFooterButton:hover:enabled {{ background: {BUTTON_HOVER}; }}
+QWidget[v2SettingsChoices="true"] QPushButton[seg="true"] {{ background: transparent; padding: 0 8px; }}
+QWidget#DefaultScaleChoices QPushButton[seg="true"] {{ padding: 0 5px; }}
+QWidget[v2SettingsChoices="true"] QPushButton[seg="true"]:hover:enabled:!checked {{ background: {BUTTON_HOVER}; }}
+QWidget[v2SettingsChoices="true"] QPushButton[seg="true"]:checked {{
+    color: {V2_BUTTON_ACCENT}; background: {V2_BUTTON_ACTIVE};
 }}
+QWidget[v2SettingsChoices="true"] QPushButton[seg="true"]:disabled {{ color: {V2_RULER}; }}
+QWidget[v2SettingsChoices="true"] QPushButton[seg="true"]:checked:disabled {{
+    color: {V2_RULER}; background: {V2_TIMELINE};
+}}
+QFrame#Field[customScale="true"] {{ background: {V2_TIMELINE}; }}
+QFrame#Field[customScale="true"] QLineEdit {{ selection-background-color: #506199; }}
+QPushButton#CustomScaleChoice {{ background: transparent; padding: 0; text-align: left; }}
+QPushButton#CustomScaleChoice:hover:enabled {{ color: #FFFFFF; }}
+QScrollBar#HotkeysScrollIndicator:vertical {{ width: 3px; }}
+QScrollBar#HotkeysScrollIndicator::handle:vertical {{ background: {V2_MINIMAP}; border-radius: 1px; }}
+QScrollBar#HotkeysScrollIndicator::add-page:vertical,
+QScrollBar#HotkeysScrollIndicator::sub-page:vertical {{ background: transparent; }}
 QFrame#Toast QPushButton {{ background: {BUTTON_HOVER}; }}
 QFrame#Toast QPushButton:hover {{ background: #4A4A4A; }}
 
@@ -261,7 +420,12 @@ QMenu {{
     border-radius: {RADIUS}px;
     padding: 6px 0;
 }}
+QMenu#V2DropDown {{ border-radius: 12px; }}
+QMenu[compactMenu="true"] QLabel[dim="true"] {{ font-weight: 400; }}
+QMenu[compactMenu="true"]::separator {{ margin: 6px 0; }}
 QMenu::item {{ padding: 5px 16px 5px 14px; background: transparent; }}
+QMenu[compactMenu="true"]::item {{ padding: 5px 11px; }}
+QMenu[compactMenu="true"]::item:disabled {{ color: #7F7F7F; }}
 QMenu::item:selected {{ background: {BUTTON_HOVER}; }}
 QMenu::item:disabled {{ color: {DIM}; }}
 QMenu::separator {{ height: 1px; background: {STROKE}; margin: 6px 12px; }}

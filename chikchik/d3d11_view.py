@@ -4,7 +4,7 @@ import os
 import time
 from ctypes import wintypes
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal, QVariantAnimation
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPixmap, QRegion
 from PySide6.QtWidgets import QLabel, QWidget
 
@@ -62,10 +62,6 @@ class CropLayer(QWidget):
             visible.top = max(visible.top, frame.top + region.top)
             visible.right = min(visible.right, frame.left + region.right)
             visible.bottom = min(visible.bottom, frame.top + region.bottom)
-            if self.view.owner._clip_resize_edge and self.devicePixelRatioF() % 1:
-                # Qt can round the alpha HWND's origin one pixel to the right
-                # when it submits the next bitmap during a fractional-DPI drag.
-                visible.right -= 1
         width, height = rect.right - rect.left, rect.bottom - rect.top
         left = max(0, visible.left - rect.left)
         top = max(0, visible.top - rect.top)
@@ -101,18 +97,23 @@ class CropLayer(QWidget):
             # The swap chain and this layered window can resize on different frames.
             # Shading the whole viewport covers either video extent, including rounded edges.
             self.view._paint_crop(painter, shade_bounds=QRectF(self.rect()))
+        self.view._paint_pills(painter)
         painter.end()
         # Qt's layered-window flush can round the screen origin again at fractional DPI.
         self._align_after_flush.start(0)
 
 
 class D3D11Surface(QWidget):
+    CROP_DRAG_PANEL_OPACITY = 0.66
+    CROP_DRAG_PANEL_FADE_MS = 100
+
     surface_ready = Signal()
     _replacement_ready = Signal(object)
     _replacement_paused = Signal(object)
     _replacement_captured = Signal(object, object)
     _fullscreen_paused = Signal(object, bool)
     _fullscreen_captured = Signal(object, object)
+    _fullscreen_refresh_captured = Signal(object, object)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -148,6 +149,8 @@ class D3D11Surface(QWidget):
             self.output_options["wid"] = str(hwnd)
         self.layer = CropLayer(self)
         self.exposed = QRegion()
+        self._pills = []
+        self._pill_fades = {}
         self.controls = []
         self.owner = self.window()
         self.owner.installEventFilter(self)
@@ -161,7 +164,8 @@ class D3D11Surface(QWidget):
         self._fullscreen_cover = None
         self._fullscreen_cloaked = False
         self._fullscreen_holding = False
-        self.live_fullscreen_enabled = os.environ.get("QTC_LIVE_FULLSCREEN") == "1"
+        self._fullscreen_refresh = None
+        self.live_fullscreen_enabled = os.environ.get("QTC_LIVE_FULLSCREEN", "1") == "1"
         self._fullscreen_mirror = None
         self._fullscreen_crop_cover = None
         self._live_reference = None
@@ -174,6 +178,7 @@ class D3D11Surface(QWidget):
         self._replacement_ready.connect(self._finish_replacement, Qt.QueuedConnection)
         self._fullscreen_paused.connect(self._capture_fullscreen, Qt.QueuedConnection)
         self._fullscreen_captured.connect(self._switch_fullscreen, Qt.QueuedConnection)
+        self._fullscreen_refresh_captured.connect(self._apply_fullscreen_refresh, Qt.QueuedConnection)
         self._composition_needs_attach = self.composition is not None
         self._missing_swapchain_logged = False
         self._seek_done.connect(self._show_rendered_surface, Qt.QueuedConnection)
@@ -181,6 +186,7 @@ class D3D11Surface(QWidget):
     def transition_fullscreen(self, change) -> bool:
         if self._fullscreen_change is not None:
             return True
+        self._fullscreen_refresh = None
         if (self.composition is None or not self._first_frame_ready or not self.has_video
                 or self._replacement_token is not None or not self.isVisible()
                 or self.owner.isMinimized()):
@@ -234,7 +240,7 @@ class D3D11Surface(QWidget):
             self._fullscreen_mirror = self.composition.mirror_to(int(host.winId()))
             self._map_live_video(self._fullscreen_mirror, reference, outgoing)
             host.show()
-            if self.crop_overlay_visible():
+            if self.crop_overlay_visible() or self._pills:
                 theme.cloak(cover, True)
                 self._show_live_crop_cover(cover, screen_origin)
             cover.show()
@@ -283,7 +289,9 @@ class D3D11Surface(QWidget):
             painter.setClipRect(QRectF(left / dpr, top / dpr,
                                        (right - left) / dpr, (bottom - top) / dpr),
                                 Qt.IntersectClip)
-        self._paint_crop(painter, shade_bounds=QRectF(self.rect()))
+        if self.crop_overlay_visible():
+            self._paint_crop(painter, shade_bounds=QRectF(self.rect()))
+        self._paint_pills(painter)
         painter.end()
 
         overlay = QLabel(cover, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -342,7 +350,7 @@ class D3D11Surface(QWidget):
         else:
             self._resize_under_cover(change, previous)
 
-    def _resize_under_cover(self, change, previous):
+    def _resize_under_cover(self, change, previous, *, refresh_reference=None):
         if self._fullscreen_change is not change:
             return
         self._fullscreen_cloaked = True
@@ -364,9 +372,10 @@ class D3D11Surface(QWidget):
             QTimer.singleShot(self._two_refreshes_ms(), self,
                               lambda: self._reveal_fullscreen(change))
             return
-        self._wait_for_fullscreen_present(change, previous, time.monotonic() + 0.18)
+        self._wait_for_fullscreen_present(change, previous, time.monotonic() + 0.18,
+                                          refresh_reference=refresh_reference)
 
-    def _wait_for_fullscreen_present(self, change, previous, deadline):
+    def _wait_for_fullscreen_present(self, change, previous, deadline, *, refresh_reference=None):
         if self._fullscreen_change is not change:
             return
         current = self.composition.present_state() if self.composition is not None else None
@@ -378,17 +387,85 @@ class D3D11Surface(QWidget):
             QTimer.singleShot(self._two_refreshes_ms(), self,
                               lambda: self._reveal_fullscreen(change))
         elif time.monotonic() >= deadline:
+            if refresh_reference is not None and (current is None or current[0] != self._output_size):
+                # If mpv has not resized yet, reveal the original fitted buffer.
+                self._output_size = previous[0]
+                self._live_reference = refresh_reference
+                self._command("set", "d3d11-composition-size", self._output_size)
+                self.sync_surface()
+                startup_log.mark("T114 fullscreen refresh timed out")
             self._reveal_fullscreen(change)
         else:
             QTimer.singleShot(8, self, lambda: self._wait_for_fullscreen_present(
-                change, previous, deadline))
+                change, previous, deadline, refresh_reference=refresh_reference))
 
     def _reveal_fullscreen(self, change):
         if self._fullscreen_change is change:
             if self.owner._frame_hidden:
                 self.owner.prepare_window_reveal(redraw=True)
             theme.dwm_flush()
+            refresh = (self._fullscreen_mirror is not None and self.owner.isFullScreen()
+                       and self._output_size != self._physical_size()
+                       and os.environ.get("QTC_FULLSCREEN_REFRESH", "1") == "1")
             self.finish_fullscreen_transition()
+            if refresh:
+                ticket = self._fullscreen_refresh = object()
+                # Give DWM a full refresh with the live mirror removed.
+                QTimer.singleShot(self._two_refreshes_ms(), self,
+                                  lambda: self._capture_fullscreen_refresh(ticket))
+
+    def _can_refresh_fullscreen(self, ticket):
+        return (ticket is self._fullscreen_refresh and not self._closing
+                and self._fullscreen_change is None and self.owner.isFullScreen()
+                and self.composition is not None and self._live_reference is not None
+                and self._scale is None and self.frame_size == self._live_frame_size
+                and self._replacement_token is None
+                and self._output_size != self._physical_size())
+
+    def _capture_fullscreen_refresh(self, ticket):
+        if not self._can_refresh_fullscreen(ticket):
+            self._cancel_refresh_capture(ticket)
+            return
+
+        def captured(error, data):
+            self._fullscreen_refresh_captured.emit(ticket, None if error else data)
+
+        try:
+            self.player.command_async("screenshot-raw", "window", callback=captured)
+        except Exception as exc:
+            self._fullscreen_refresh = None
+            startup_log.mark(f"T114 fullscreen refresh capture: {exc}")
+        else:
+            QTimer.singleShot(240, self, lambda: self._cancel_refresh_capture(ticket))
+
+    def _cancel_refresh_capture(self, ticket):
+        if ticket is self._fullscreen_refresh and self._fullscreen_change is None:
+            self._fullscreen_refresh = None
+
+    def _apply_fullscreen_refresh(self, ticket, data):
+        if not self._can_refresh_fullscreen(ticket):
+            self._cancel_refresh_capture(ticket)
+            return
+        image = self._screenshot_image(data)
+        previous = self.composition.present_state()
+        if (image is None or previous is None
+                or f"{image.width()}x{image.height()}" != previous[0]
+                or previous[0] != self._output_size):
+            self._fullscreen_refresh = None
+            return
+        reference = self._live_reference
+
+        def refresh():
+            self._live_reference = None
+            self.composition.set_transform(1, 0, 0)
+            self.sync_surface()
+            startup_log.mark(f"T114 fullscreen refresh requested {self._output_size}")
+
+        self._fullscreen_change = refresh
+        self._show_fullscreen_cover(image, video_source=reference)
+        QTimer.singleShot(self._two_refreshes_ms(), self,
+                          lambda: self._resize_under_cover(
+                              refresh, previous, refresh_reference=reference))
 
     def _release_fullscreen_hold(self):
         if self._fullscreen_holding:
@@ -397,6 +474,7 @@ class D3D11Surface(QWidget):
                 self._set_pause(bool(self._state.get("pause")))
 
     def finish_fullscreen_transition(self):
+        self._fullscreen_refresh = None
         if self._fullscreen_change is None:
             return
         self._fullscreen_change = None
@@ -456,7 +534,7 @@ class D3D11Surface(QWidget):
         if cover is not None:
             cover.deleteLater()
 
-    def _show_fullscreen_cover(self, image):
+    def _show_fullscreen_cover(self, image, *, video_source=None):
         # Keep the outgoing pixels at their original screen bounds while Qt
         # changes the owner geometry and mpv renders into the new swap chain.
         origin = self.mapTo(self.owner, QPoint())
@@ -465,9 +543,15 @@ class D3D11Surface(QWidget):
             painter = QPainter(frame)
             painter.translate(origin)
             painter.setClipRegion(self.exposed)
-            painter.drawImage(self.rect(), image)
+            if video_source is None:
+                painter.drawImage(self.rect(), image)
+            else:
+                painter.fillRect(self.rect(), QColor(theme.VIDEO_BG))
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                painter.drawImage(self.video_rect(), image, video_source)
             if self.crop_overlay_visible():
                 self._paint_crop(painter, shade_bounds=QRectF(self.rect()))
+            self._paint_pills(painter)
             painter.end()
 
         window_rect = QRect(self.owner.mapToGlobal(QPoint()), self.owner.size())
@@ -528,7 +612,7 @@ class D3D11Surface(QWidget):
 
     def prepare_file_replacement(self, open_file):
         """Deliver a snapshot of the outgoing viewport without waiting on mpv in Qt."""
-        if self._fullscreen_mirror is not None:
+        if self._fullscreen_mirror is not None or self._fullscreen_refresh is not None:
             self.finish_fullscreen_transition()
         pending = self._replacement_capture
         was_playing = pending[2] if pending is not None else self.playing
@@ -660,9 +744,74 @@ class D3D11Surface(QWidget):
                 self.composition = None
                 self._composition_needs_attach = False
 
-    def watch_control(self, control):
-        self.controls.append(control)
+    def watch_control(self, control, *, pill=False):
+        self.controls.append((control, pill))
         control.installEventFilter(self)
+
+    def _paint_pills(self, painter):
+        if not self._pills:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        border, fill = QColor(theme.PILL_BORDER), QColor(theme.PILL_FILL)
+        for control, rect in self._pills:
+            fade = self._pill_fades.get(control)
+            if fade is not None:
+                # Composite the complete panel once, including its current field values.
+                # The real widget is masked out of the backing store during this pass.
+                dpr = painter.device().devicePixelRatioF()
+                panel = QPixmap(rect.size() * dpr)
+                panel.setDevicePixelRatio(dpr)
+                panel.fill(Qt.transparent)
+                panel_painter = QPainter(panel)
+                panel_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                local_rect = control.rect()
+                panel_painter.fillPath(theme.pill_path(local_rect), border)
+                panel_painter.fillPath(theme.pill_path(local_rect, 1), fill)
+                panel_painter.setClipRegion(theme.pill_interior(local_rect))
+                control.render(panel_painter, QPoint(), QRegion(),
+                               QWidget.DrawWindowBackground | QWidget.DrawChildren | QWidget.IgnoreMask)
+                panel_painter.end()
+                painter.setOpacity(fade.currentValue())
+                painter.drawPixmap(rect.topLeft(), panel)
+                painter.setOpacity(1.0)
+            else:
+                painter.fillPath(theme.pill_path(rect), border)
+                painter.fillPath(theme.pill_path(rect, 1), fill)
+        painter.restore()
+
+    def _release_pill(self, control):
+        fade = self._pill_fades.pop(control)
+        fade.stop()
+        fade.deleteLater()
+        control.set_composited(False)
+
+    def _sync_pill_fades(self, pointer):
+        """Keep each widget in the crop layer until its fade back to opaque ends."""
+        before = set(self._pill_fades)
+        visible = {control for control, _ in self._pills} if pointer is not None else set()
+        hovered = next((control for control, rect in self._pills
+                        if pointer is not None and theme.pill_path(rect).contains(pointer)), None)
+        if hovered is not None and hovered not in self._pill_fades:
+            fade = QVariantAnimation(self)
+            fade.setDuration(self.CROP_DRAG_PANEL_FADE_MS)
+            fade.setStartValue(1.0)
+            fade.setEndValue(1.0)
+            fade.valueChanged.connect(lambda _: self.layer.update())
+            fade.finished.connect(self.sync_surface)
+            self._pill_fades[hovered] = fade
+            hovered.set_composited(True)
+        for control, fade in tuple(self._pill_fades.items()):
+            target = self.CROP_DRAG_PANEL_OPACITY if control is hovered else 1.0
+            current = fade.currentValue()
+            if control not in visible or (target == 1.0 and current == 1.0):
+                self._release_pill(control)
+            elif fade.endValue() != target:
+                fade.stop()
+                fade.setStartValue(current)
+                fade.setEndValue(target)
+                fade.start()
+        return before != self._pill_fades.keys()
 
     def eventFilter(self, obj, event):
         if (obj is self.owner and event.type() == QEvent.WindowStateChange
@@ -677,14 +826,27 @@ class D3D11Surface(QWidget):
         if getattr(self, "_changing_canvas", False):
             return
         if self._closing or not self.isVisible() or self.owner.isMinimized():
+            self._sync_pill_fades(None)
             self.layer.hide()
             return
         region = QRegion(self.rect())
         origin = self.mapToGlobal(QPoint())
-        for control in self.controls:
+        previous_pills = self._pills
+        self._pills = []
+        for control, pill in self.controls:
             if control.isVisible():
                 corner = control.mapToGlobal(QPoint()) - origin
-                region -= QRegion(QRect(corner, control.size()))
+                rect = QRect(corner, control.size())
+                if not rect.intersects(self.rect()):
+                    continue
+                if pill:
+                    self._pills.append((control, rect))
+                else:
+                    region -= QRegion(rect)
+        opacity_changed = self._sync_pill_fades(self.crop_drag_position())
+        for control, rect in self._pills:
+            if control not in self._pill_fades:
+                region -= theme.pill_interior(rect)
         # Keep the native child mapped at its real size during preroll.
         # During a captured replacement the overlay covers it without moving it.
         # If capture failed, clip it past the edge of its actual native parent.
@@ -721,11 +883,12 @@ class D3D11Surface(QWidget):
                 self.host.setMask(mask)
         video = not preroll and getattr(self, "has_video", False) and not region.isEmpty()
         self.host.setVisible(preroll or video)
-        if video and (frozen or self.crop_overlay_visible()):
+        if video and (frozen or self.crop_overlay_visible() or self._pills):
             moved = self.layer.align_to(self.host)
             self.layer.show()
-            if moved and not frozen:
-                # Replace the retained layered-window bitmap before this geometry change returns.
+            pills_moved = self.owner._native_size_move and self._pills != previous_pills
+            if (moved or pills_moved or opacity_changed) and not frozen:
+                # Replace the retained bitmap as the video mask changes.
                 self.layer.repaint()
                 self.layer.align_to(self.host)
             else:
@@ -738,13 +901,15 @@ class D3D11Surface(QWidget):
         self.sync_surface()
 
     def hideEvent(self, event):
+        self._sync_pill_fades(None)
         self.layer.hide()
         super().hideEvent(event)
 
     def paintEvent(self, event):
         self.sync_surface()
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(theme.VIDEO_BG))
+        painter.fillRect(self.rect(), QColor(
+            theme.VIDEO_BG if self.has_video else self.empty_background))
         if not self.has_video:
             painter.setPen(QColor(theme.DIM))
             painter.drawText(self.rect(), Qt.AlignCenter, self.empty_text)

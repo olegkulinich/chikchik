@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import sys
 
-WM_WINDOWPOSCHANGING = 0x0046
+WM_WINDOWPOSCHANGED = 0x0047
 WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
 WM_NCPAINT = 0x0085
+WM_NCACTIVATE = 0x0086
+WM_NCMOUSELEAVE = 0x02A2
 
 HTTRANSPARENT = -1
 HTCAPTION = 2
+HTMINBUTTON, HTMAXBUTTON, HTCLOSE = 8, 9, 20
 HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT = 10, 11, 12, 13, 14
 HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = 15, 16, 17
 
@@ -27,6 +30,14 @@ if ENABLED:
 
     _user32 = ctypes.windll.user32
     _dwm = ctypes.windll.dwmapi
+    _user32.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    _user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    _user32.GetWindowLongW.restype = wintypes.LONG
+    _dwm.DwmExtendFrameIntoClientArea.argtypes = (wintypes.HWND, ctypes.c_void_p)
+    _dwm.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+    _dwm.DwmDefWindowProc.argtypes = (*_user32.DefWindowProcW.argtypes, ctypes.POINTER(ctypes.c_ssize_t))
+    _dwm.DwmDefWindowProc.restype = wintypes.BOOL
 
     class _WINDOWPOS(ctypes.Structure):
         _fields_ = [("hwnd", wintypes.HWND), ("hwndInsertAfter", wintypes.HWND),
@@ -88,6 +99,32 @@ def message(event_type, message_ptr):
     return msg.message, msg.hWnd, msg.wParam, msg.lParam
 
 
+def extend_caption_client(hwnd, wparam, lparam):
+    rect = _NCCALCSIZE_PARAMS.from_address(lparam).rgrc[0] if wparam else wintypes.RECT.from_address(lparam)
+    top, left = rect.top, rect.left
+    _user32.DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam)
+    # Leave the off-screen resize border out of a maximized client.
+    rect.top = top + rect.left - left if _user32.IsZoomed(hwnd) else top
+
+
+def caption_hit(msg):
+    kind, hwnd, wparam, lparam = msg
+    result = ctypes.c_ssize_t()
+    if _dwm.DwmDefWindowProc(hwnd, kind, wparam, lparam, ctypes.byref(result)):
+        return result.value
+    return None
+
+
+def caption_button_width(widget):
+    hwnd = wintypes.HWND(int(widget.winId()))
+    bounds = wintypes.RECT()
+    if (_dwm.DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS,
+                                  ctypes.byref(bounds), ctypes.sizeof(bounds)) != 0
+            or bounds.left >= bounds.right):
+        return 138
+    return round((bounds.right - bounds.left) / widget.devicePixelRatioF())
+
+
 def calc_size(hwnd, wparam, lparam) -> bool:
     """WM_NCCALCSIZE: client area = the whole window. A maximized window hangs its
     frame off-screen, so pull the client rect back in by the frame thickness."""
@@ -113,6 +150,7 @@ def calc_size(hwnd, wparam, lparam) -> bool:
 
 
 DWMWA_BORDER_COLOR = 34            # Windows 11 (build 22000+); error on Windows 10
+DWMWA_CAPTION_BUTTON_BOUNDS = 5
 DWMWA_COLOR_NONE = 0xFFFFFFFE
 DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
 DWMWA_NCRENDERING_POLICY = 2
@@ -195,15 +233,9 @@ def _set_rect_region(hwnd, left: int, top: int, right: int, bottom: int, *, redr
     return False
 
 
-def is_resize(hwnd, lparam) -> bool:
-    position = _WINDOWPOS.from_address(lparam)
-    if position.flags & 0x0001:  # SWP_NOSIZE
-        return False
-    frame = wintypes.RECT()
-    if not _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(frame)):
-        return False
-    return (position.cx != frame.right - frame.left
-            or position.cy != frame.bottom - frame.top)
+def activate_without_frame_paint(hwnd, active) -> int:
+    # Keep the activation change while suppressing the hidden native caption paint.
+    return _user32.DefWindowProcW(hwnd, WM_NCACTIVATE, active, -1)
 
 
 def set_canvas_region(widget, canvas, *, redraw=False) -> bool:
@@ -223,12 +255,13 @@ def set_canvas_region(widget, canvas, *, redraw=False) -> bool:
                             top + round(canvas.height() * dpr), redraw=redraw)
 
 
-def refresh(widget, hidden: bool, *, clean: bool = False, recalculate: bool = True) -> None:
+def refresh(widget, hidden: bool, *, clean: bool = False,
+            recalculate: bool = True, caption_height: int = 0) -> None:
     """Apply the frame appearance and, for legacy Hide UI, recalculate its client area."""
     if not ENABLED:
         return
     hwnd = wintypes.HWND(int(widget.winId()))
-    margins = _MARGINS(0, 0, 0, 0)
+    margins = _MARGINS(0, 0, round(caption_height * widget.devicePixelRatioF()), 0)
     _dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
     _set_dwm_attribute(hwnd, DWMWA_BORDER_COLOR,
                        DWMWA_COLOR_NONE if hidden else DWMWA_COLOR_DEFAULT)
@@ -355,6 +388,13 @@ def keep_aspect(rect, edge: int, extra_w: int, extra_h: int, aspect: float,
         rect.bottom = rect.top + h
 
 
+def raise_without_owner(hwnd) -> None:
+    """Raise an overlay without restacking its owner."""
+    if ENABLED and hwnd:
+        # HWND_TOP, NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER
+        _user32.SetWindowPos(wintypes.HWND(int(hwnd)), None, 0, 0, 0, 0, 0x0213)
+
+
 def set_topmost(hwnd, on: bool) -> None:
     """T45: Pin on Top through WinAPI — Qt's WindowStaysOnTopHint re-creates the
     native window, which breaks the OpenGL view and the Hide UI frame."""
@@ -364,6 +404,10 @@ def set_topmost(hwnd, on: bool) -> None:
     after = wintypes.HWND(-1 if on else -2)       # HWND_TOPMOST / HWND_NOTOPMOST
     _user32.SetWindowPos(wintypes.HWND(int(hwnd)), after, 0, 0, 0, 0,
                          swp_nosize | swp_nomove | swp_noactivate)
+
+
+def is_topmost(hwnd) -> bool:
+    return bool(_user32.GetWindowLongW(hwnd, -20) & 0x0008)  # GWL_EXSTYLE, WS_EX_TOPMOST
 
 
 def window_size(hwnd) -> tuple[int, int, int, int] | None:
