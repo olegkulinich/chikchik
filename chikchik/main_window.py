@@ -1038,6 +1038,12 @@ class _FloatingTool(_PillPanel):
         self.fields = fields
         layout = fields.layout()
         self._all_fields = tuple(layout.itemAt(i).widget() for i in range(layout.count()))
+        if sys.platform == "darwin":
+            fields.setFixedHeight(theme.H)
+            for widget in (fields, *self._all_fields):
+                widget.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
+            for field in self._all_fields:
+                layout.setAlignment(field, Qt.AlignmentFlag.AlignVCenter)
         self._summary_fields = summary
         self.name = QLabel(toggle.text())
         self.compact = _PillPanel(parent)
