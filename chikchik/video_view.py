@@ -1491,8 +1491,8 @@ class VideoView(VideoSurface):
         modifiers = event.modifiers() if event is not None else Qt.KeyboardModifier.NoModifier
         pen = event is not None and _is_pen(event)
         mac_pointer = sys.platform == "darwin" and not pen
-        option_scrub = mac_pointer and bool(modifiers & Qt.KeyboardModifier.AltModifier)
         zone = self._zone_at(pos)
+        option_scrub = mac_pointer and not zone and bool(modifiers & Qt.KeyboardModifier.AltModifier)
         crop_edit = self.crop_enabled and self.crop_editable
         if (mac_pointer and not (option_scrub or zone or crop_edit)
                 and primary_press_subtype() == TOUCH_SUBTYPE):
