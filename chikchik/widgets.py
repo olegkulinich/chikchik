@@ -1557,6 +1557,16 @@ class _PopoverClose(QPushButton):
             painter.drawImage(target, theme.caption_glyph("close", self.underMouse()))
 
 
+class _PopoverTitle(QLabel):
+    def paintEvent(self, event) -> None:
+        with QPainter(self) as painter:
+            painter.setPen(QColor(theme.DIM))
+            text = self.text()
+            bounds = painter.fontMetrics().tightBoundingRect(text)
+            origin = QRectF(self.contentsRect()).center() - QRectF(bounds).center()
+            painter.drawText(origin, text)
+
+
 class Popover(QFrame):
     """Floating panel (Settings, Hotkeys). A click outside doesn't close it (only menus
     close that way); ✕, Esc or its own hotkey (`toggle_keys`) do. T56 (B2): not modal —
@@ -1597,7 +1607,8 @@ class Popover(QFrame):
             self.body.setContentsMargins(theme.GAP2, 12, theme.GAP2, theme.GAP2)
         self.body.setSpacing(6)
         # 12.9: title centred, ✕ on its line at the right (title colour, lighter on hover)
-        header = dim_label(title)
+        mac_v2 = self.v2 and sys.platform == "darwin"
+        header = _PopoverTitle(title) if mac_v2 else dim_label(title)
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row = QHBoxLayout()
         row.setContentsMargins(8 if self.v2 else 0, 0, 8 if self.v2 else 0, 0)
@@ -1611,6 +1622,9 @@ class Popover(QFrame):
             close.setText("")
             close.setAccessibleName("Close")
             header.setFixedHeight(self.V2_BAR_HEIGHT)
+            if mac_v2:
+                for widget in (header, close):
+                    widget.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
         elif _glyph_font():
             font = QFont(_glyph_font())
             font.setPixelSize(12)
