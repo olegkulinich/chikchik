@@ -900,6 +900,7 @@ class Timeline(QWidget):
         self.trim_preview: tuple[float, float] | None = None
         self.edge_trim = False
         self.hover_ruler = False
+        self._ruler_hover = None
         self._ruler_alpha = 0.0
         self._ruler_fade = QVariantAnimation(self)
         self._ruler_fade.setDuration(100)
@@ -1102,6 +1103,11 @@ class Timeline(QWidget):
         self._ruler_fade.setEndValue(target)
         self._ruler_fade.start()
 
+    def sync_ruler_hover(self, hovered: bool) -> None:
+        self._ruler_hover = hovered
+        if self.hover_ruler:
+            self._fade_ruler(hovered or self.is_dragging())
+
     def enterEvent(self, event) -> None:
         if self.hover_ruler:
             self.update()
@@ -1201,7 +1207,8 @@ class Timeline(QWidget):
                 else:
                     p.fillRect(QRectF(x1, 0, max(2.0, x2 - x1 + 1), h), QColor(theme.TRIM_RANGE))
             if self.hover_ruler:
-                self._fade_ruler(self.underMouse() or self.is_dragging())
+                hovered = self.underMouse() if self._ruler_hover is None else self._ruler_hover
+                self._fade_ruler(hovered or self.is_dragging())
             opacity = 1.0 if not self.hover_ruler or self.is_zoomed() else self._ruler_alpha
             if opacity > 0:
                 p.save()

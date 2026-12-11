@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QPen,
     QRegion,
     QShortcut,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -105,7 +106,7 @@ from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_ALIASES, MENU_SHORTCUTS, SCAL
 from .popovers import HotkeysPopover, SettingsPopover
 from .updates import UpdateChecker
 from .video_view import VideoView
-from .video_backend import USE_D3D11, USE_IOSURFACE
+from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
 from .widgets import (
     FieldGroup,
     _FieldEdit,
@@ -1219,6 +1220,7 @@ class MainWindow(QMainWindow):
         self._ui_ready = False
         self._fullscreen = False
         self._mac_fullscreen_observer = None
+        self._mac_timeline_scroll = None
         self._mac_fs_pending = None
         self._hover_trace_until = 0.0
         self._hover_trace_last = None
@@ -1384,11 +1386,14 @@ class MainWindow(QMainWindow):
             probe = self._probe
             sequence = is_image(self._preload)
 
-            def decoder() -> str:                 # asked when the video of the preload starts
+            def decoder() -> str | None:          # asked when the video of the preload starts
                 info = probe.peek() if probe is not None else None
                 startup_log.mark(f"probe ready at preload: {'yes' if info else 'no'}")
-                if info is None and sequence:     # T96: a sequence is always intra-only
-                    return intra_threads_option()
+                if info is None:
+                    if sequence:                 # T96: a sequence is always intra-only
+                        return intra_threads_option()
+                    if MAC_DIRECT_HEVC:          # Wait for the codec before choosing the decoder.
+                        return None
                 return decoder_options(info)
 
             self.video.preload(self._preload_sequence_url if sequence else self._preload,
@@ -2662,6 +2667,9 @@ class MainWindow(QMainWindow):
         if USE_D3D11:
             self.video.prepare_file_replacement(
                 lambda image: self._apply_open_info(path, info, keep, image))
+        elif USE_IOSURFACE and self.info is not None and keep is None:
+            self.video.fade_for_replacement(
+                lambda: self._apply_open_info(path, info, keep), outgoing_audio=self.audio is not None)
         else:
             self._apply_open_info(path, info, keep)
 
@@ -2849,6 +2857,8 @@ class MainWindow(QMainWindow):
         if self._v2_layout:
             if sys.platform == "darwin":
                 self._sync_mac_button_hover()
+                if USE_IOSURFACE:
+                    self._sync_mac_timeline_hover()
             else:
                 self._sync_v2_button_hover()
             lights = self._window_title._caption_lights
@@ -4174,11 +4184,12 @@ class MainWindow(QMainWindow):
                     self._apply_pin()
                 if fs_trace.TRACE:
                     QTimer.singleShot(700, self, lambda: fs_trace.dump(started))
-                if not entering and self._v2_layout:
-                    self._window_title._align_native_caption()
-                    QTimer.singleShot(0, self, self._restore_exit_hover)
-                    self._hover_trace_until = time.monotonic() + 12
-                    self._hover_trace_last = None
+                if self._v2_layout:
+                    if not entering:
+                        self._window_title._align_native_caption()
+                        self._hover_trace_until = time.monotonic() + 12
+                        self._hover_trace_last = None
+                    QTimer.singleShot(0, self, self._restore_mac_control_tracking)
             else:
                 if fs_trace.STAGED:
                     QTimer.singleShot(100, self, advance)
@@ -5114,13 +5125,59 @@ class MainWindow(QMainWindow):
         if win_frame.ENABLED and self.isVisible() and not self.isMinimized() and self._pinned():
             win_frame.set_topmost(self.winId(), True)
 
-    def _restore_exit_hover(self) -> None:
+    def _restore_mac_control_tracking(self) -> None:
         mac = self._mac_fullscreen_observer
-        if self._fullscreen or mac is None or self._mac_fs_pending is not None:
+        if mac is None or self._mac_fs_pending is not None:
             return
-        if QApplication.activePopupWidget() is None and not mac.is_key_window():
-            mac.restore_windowed_focus()
+        if QApplication.activePopupWidget() is None:
+            mac.restore_control_tracking()
+            if mac.is_key_window() and not self.isActiveWindow():
+                self.activateWindow()
+        if USE_IOSURFACE:
+            self._mac_timeline_scroll = None
+            self.timeline.stop_trackpad_pan()
+            self.video.install_scroll_monitor(self._mac_timeline_wheel)
         self._sync_mac_button_hover()
+
+    def _sync_mac_timeline_hover(self) -> None:
+        hovered = (self._controls_window_active() and QApplication.activePopupWidget() is None
+                   and self.childAt(self.mapFromGlobal(QCursor.pos())) is self.timeline)
+        self.timeline.sync_ruler_hover(hovered)
+
+    def _mac_timeline_wheel(self, pixel_x, pixel_y, wheel_x, wheel_y, phase, inverted) -> bool:
+        # The AppKit window style switch can leave Qt routing scroll to the old
+        # view. Arbitrate native scroll first, while leaving canvas events to Qt.
+        mac = self._mac_fullscreen_observer
+        if (mac is None or self.timeline.duration <= 0 or not self._controls_window_active()
+                or self._mac_fs_pending is not None or QApplication.activePopupWidget() is not None
+                or QWidget.mouseGrabber() is not None or mac.mouse_buttons_down()):
+            self._mac_timeline_scroll = None
+            return False
+        scroll = (Qt.ScrollPhase.NoScrollPhase, Qt.ScrollPhase.ScrollBegin,
+                  Qt.ScrollPhase.ScrollUpdate, Qt.ScrollPhase.ScrollEnd,
+                  Qt.ScrollPhase.ScrollMomentum)[phase]
+        global_pos = QCursor.pos()
+        over_timeline = self.childAt(self.mapFromGlobal(global_pos)) is self.timeline
+        if scroll == Qt.ScrollPhase.NoScrollPhase:
+            self._mac_timeline_scroll = None
+            if not over_timeline:
+                return False
+        else:
+            if scroll == Qt.ScrollPhase.ScrollBegin or self._mac_timeline_scroll is None:
+                self._mac_timeline_scroll = over_timeline
+            if not self._mac_timeline_scroll:
+                return False
+        if not self.timeline.isVisible():
+            return False
+        wheel = QWheelEvent(QPointF(self.timeline.mapFromGlobal(global_pos)), QPointF(global_pos),
+                            QPoint(round(pixel_x), round(pixel_y)),
+                            QPoint(round(wheel_x * 120), round(wheel_y * 120)),
+                            Qt.MouseButton.NoButton, QApplication.queryKeyboardModifiers(),
+                            scroll, inverted)
+        if scroll in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.NoScrollPhase):
+            self.video.stop_trackpad_pan()
+        self.timeline.wheelEvent(wheel)
+        return True
 
     def _controls_window_active(self) -> bool:
         mac = self._mac_fullscreen_observer
