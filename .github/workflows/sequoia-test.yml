@@ -89,14 +89,18 @@ jobs:
           codecs="$(stream_codecs "$mp4")"
           grep -x h264 <<< "$codecs"
           grep -x aac <<< "$codecs"
+          version="$(python -c 'from chikchik.version import VERSION; print(VERSION)')"
+          archive="ChikChik-$version-macOS-arm64.zip"
+          notices="ChikChik-$version-macOS-Third-Party-Notices.zip"
           mkdir -p artifact
-          ditto -c -k --keepParent "$app" artifact/ChikChik-macOS-Sequoia-arm64-test.zip
-          ditto -c -k --keepParent "$app/Contents/Resources/licenses" artifact/ChikChik-macOS-Third-Party-Notices.zip
+          ditto -c -k --keepParent "$app" "artifact/$archive"
+          ditto -c -k --keepParent "$app/Contents/Resources/licenses" "artifact/$notices"
           cd artifact
-          shasum -a 256 ChikChik-macOS-Sequoia-arm64-test.zip > ChikChik-macOS-Sequoia-arm64-test.zip.sha256
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 "$notices" > "$notices.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: ChikChik-macOS-Sequoia-arm64-test
+          name: ChikChik-macOS-arm64
           path: artifact/
           if-no-files-found: error
           compression-level: 0
