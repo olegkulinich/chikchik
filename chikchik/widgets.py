@@ -1553,8 +1553,15 @@ class _PopoverClose(QPushButton):
         size = theme.CAPTION_GLYPH_SIZE
         target = QRect((self.width() - size) // 2, (self.height() - size) // 2, size, size)
         with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawImage(target, theme.caption_glyph("close", self.underMouse()))
+            if sys.platform == "darwin":
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(QPen(QColor("#FFFFFF" if self.underMouse() else theme.V2_RULER), 1))
+                glyph = QRectF(target).adjusted(0.75, 0.75, -0.75, -0.75)
+                painter.drawLine(glyph.topLeft(), glyph.bottomRight())
+                painter.drawLine(glyph.topRight(), glyph.bottomLeft())
+            else:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(target, theme.caption_glyph("close", self.underMouse()))
 
 
 class _PopoverTitle(QLabel):
