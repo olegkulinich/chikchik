@@ -44,6 +44,22 @@ jobs:
           cp COPYING.GPLv2 LICENSE.md "$RUNNER_TEMP/media-notices/"
           "$RUNNER_TEMP/media/bin/ffmpeg" -version > "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
           printf '\nSource: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\n' >> "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
+      - name: Collect runtime license texts
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          notices="$RUNNER_TEMP/media-notices"
+          python_version="$(python -c 'import platform; print(platform.python_version())')"
+          python_source="https://www.python.org/ftp/python/$python_version/Python-$python_version.tar.xz"
+          curl --fail --location --retry 3 --output "$notices/CPython-LICENSE.txt" \
+            "https://raw.githubusercontent.com/python/cpython/v$python_version/LICENSE"
+          printf '%s\n' "$python_source" > "$notices/CPython-source.txt"
+          brew fetch --build-from-source glib
+          glib_prefix="$(brew --prefix glib)"
+          glib_version="$(basename "$(cd "$glib_prefix" && pwd -P)")"
+          tar -xOf "$(brew --cache --build-from-source glib)" "glib-${glib_version%%_*}/COPYING" \
+            > "$notices/GLib-COPYING.txt"
+          test -s "$notices/GLib-COPYING.txt"
       - name: Build and inspect the app
         run: |
           python packaging/macos/build.py \
@@ -75,6 +91,7 @@ jobs:
           grep -x aac <<< "$codecs"
           mkdir -p artifact
           ditto -c -k --keepParent "$app" artifact/ChikChik-macOS-Sequoia-arm64-test.zip
+          ditto -c -k --keepParent "$app/Contents/Resources/licenses" artifact/ChikChik-macOS-Third-Party-Notices.zip
           cd artifact
           shasum -a 256 ChikChik-macOS-Sequoia-arm64-test.zip > ChikChik-macOS-Sequoia-arm64-test.zip.sha256
       - uses: actions/upload-artifact@v4

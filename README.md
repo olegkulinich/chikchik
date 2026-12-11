@@ -43,8 +43,18 @@ Right-click anywhere in the viewer to find commands and open **Hotkeys**.
 
 ## Install
 
+### Windows
+
 1. Download the Windows installer (`.exe`) from the [latest release](https://github.com/olegkulinich/chikchik/releases/latest).
 2. Run the installer. Windows SmartScreen may show a warning because the installer is unsigned. The release includes a `.sha256` file you can use to verify the download.
+
+### macOS (Apple Silicon)
+
+Starting with version 1.1.0, download the macOS ZIP from the [latest release](https://github.com/olegkulinich/chikchik/releases/latest), extract it, and move `ChikChik.app` to **Applications**. This build targets macOS 15 or later on Apple Silicon and has an ad hoc signature. It has not been notarized by Apple.
+
+If macOS blocks the first launch because it cannot verify the developer, go to **System Settings → Privacy & Security**, scroll down, and select **Open Anyway** for ChikChik. Confirm the prompt. Use the ZIP from the official release and check it against the accompanying `.sha256` file. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
+
+### Updates
 
 ChikChik checks GitHub for updates once a day by default. You can turn off automatic checks or check manually in **Settings → Updates**.
 

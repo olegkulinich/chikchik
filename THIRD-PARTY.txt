@@ -1,5 +1,5 @@
 ChikChik! bundles the following third-party software.
-Update the versions here when you replace ffmpeg\ or the mpv DLL.
+The versions below describe the Windows package. See the macOS section for the Apple Silicon package.
 
 FFmpeg 9.0.2 (gyan.dev "release essentials" build) - GNU GPL v3
   Files:   ffmpeg\ffmpeg.exe, ffmpeg\ffprobe.exe (run as separate programs)
@@ -30,3 +30,40 @@ Fluent Emoji (3D: victory hand) - MIT License, (c) Microsoft Corporation
   Files:   icon.ico, icon.icns, gif.ico (app and Explorer menu icons)
   License: licenses\LICENSE-FluentEmoji.txt
   Source:  https://github.com/microsoft/fluentui-emoji
+
+
+macOS ARM64 package
+-------------------
+The release's macOS notices archive is a copy of ChikChik.app/Contents/Resources/licenses.
+macOS-components.txt lists the exact versions and bundled Homebrew binaries.
+The homebrew/ subdirectories contain the installed formula recipes (including
+source URLs, hashes or revisions, patches and build flags) and license notices.
+The media/ directory contains the FFmpeg CLI build configuration and upstream
+notices collected for the release.
+
+FFmpeg 9.1 command-line tools, built with --enable-gpl and libx264
+  License: GNU GPL v2 or later; see media/COPYING.GPLv2 and media/LICENSE.md.
+  Source:  https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  Build:   .github/workflows/sequoia-test.yml and media/FFmpeg-build.txt
+  The separately bundled FFmpeg dylibs used by libmpv come from Homebrew.
+  See homebrew/ffmpeg for their build flags, sources and license notices.
+
+libmpv 0.42.0 (Homebrew) and its linked libraries
+  Source and build: homebrew/mpv/mpv.rb and the other bundled formula recipes.
+  License notices: homebrew/mpv and the corresponding dependency directories.
+
+Qt and PySide6/Shiboken6 6.10.1
+  License: see LICENSE.LGPL-3.0 and LICENSE for the GNU LGPL and GPL.
+  Qt:      https://download.qt.io/official_releases/qt/6.10/6.10.1/single/
+  PySide6: https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.10.1-src/
+
+CPython
+  License and exact source version: see media/CPython-LICENSE.txt and
+  media/CPython-source.txt.
+
+python-mpv and PyInstaller
+  See the installed license files in python/ and the exact versions in
+  macOS-components.txt.
+  PyInstaller source: https://github.com/pyinstaller/pyinstaller/tree/v6.22.3
+
+Inter and Fluent Emoji use the same notices as the Windows package.
