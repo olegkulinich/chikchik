@@ -13,6 +13,7 @@ from . import mac_fs_trace as trace
 _double_pointer = ct.POINTER(ct.c_double)
 _resize_callback = ct.CFUNCTYPE(None, ct.c_double, ct.c_double, _double_pointer, _double_pointer)
 _resize_notice = ct.CFUNCTYPE(None)
+_scroll_callback = ct.CFUNCTYPE(ct.c_bool, *([ct.c_double] * 4), ct.c_int, ct.c_bool)
 
 
 class IOSurface(QWidget):
@@ -20,6 +21,7 @@ class IOSurface(QWidget):
         super().__init__(parent)
         self._native = None
         self._resize_view_id = None
+        self._scroll_monitor = None
         self._geometry_depth = 0
         self._geometry_key = None
         self._had_overlay = False
@@ -58,6 +60,10 @@ class IOSurface(QWidget):
 
     def close_layer(self):
         if self._native:
+            if self._scroll_monitor:
+                self._layer_lib.chik_layer_remove_scroll_monitor(self._scroll_monitor)
+                self._scroll_monitor = None
+                self._scroll_callback = None
             if self._resize_view_id is not None:
                 self._layer_lib.chik_layer_window_resize(
                     self._resize_view_id, _resize_callback(), _resize_notice())
@@ -66,6 +72,18 @@ class IOSurface(QWidget):
                 self._resize_notice = None
             self._layer_lib.chik_layer_detach(self._native)
             self._native = None
+
+    def install_scroll_monitor(self, callback):
+        if self._scroll_monitor:
+            return
+        install = self._layer_lib.chik_layer_monitor_scroll
+        install.argtypes = (ct.c_void_p, _scroll_callback)
+        install.restype = ct.c_void_p
+        remove = self._layer_lib.chik_layer_remove_scroll_monitor
+        remove.argtypes = (ct.c_void_p,)
+        remove.restype = None
+        self._scroll_callback = _scroll_callback(callback)
+        self._scroll_monitor = install(int(self.winId()), self._scroll_callback)
 
     def install_proportional_resize(self, view_id, constrain, reset, align_caption=None):
         install = self._layer_lib.chik_layer_window_resize

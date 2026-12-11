@@ -8,10 +8,10 @@ import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QCursor, QOpenGLContext, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication
-from .video_backend import USE_D3D11, USE_IOSURFACE
+from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
 
 if USE_D3D11:
     from .d3d11_view import D3D11Surface as VideoSurface
@@ -63,6 +63,7 @@ class VideoView(VideoSurface):
     _seek_done = Signal()              # from mpv's event thread → GUI thread
     _display_changed = Signal()        # dwidth/dheight arrived → re-apply zoom
     _pause_changed = Signal(bool)      # E3 (T93): mpv's pause → GUI thread
+    _audio_file_ready = Signal(object)
 
     # Read from a cache filled by mpv's event thread: a synchronous property read
     # waits for the mpv core, which is busy for the whole seek (~200 ms on long
@@ -90,7 +91,7 @@ class VideoView(VideoSurface):
             # E4 build 2: no GPU interop — the -copy decoders hand frames back to the CPU, and
             # loading the interops (d3d11va, dxva2, cuda, vulkan…) cost ~65 ms of the render
             # context (bench 2026-11-15: window −70 ms, first frame −80 ms).
-            gpu_hwdec_interop="no",
+            gpu_hwdec_interop="auto" if MAC_DIRECT_HEVC else "no",
             osc=False,
             input_default_bindings=False,
             input_vo_keyboard=False,
@@ -150,6 +151,20 @@ class VideoView(VideoSurface):
         self._mpv = mpv
         self._playing_entry = None
         self._replacement_entry = None
+        self._audio_swap = None
+        if USE_IOSURFACE:
+            self._volume = 100
+            self._muted = False
+            self._audio_gain = 1.0
+            self._audio_entry = None
+            self._last_audio_restart = None
+            self._audio_load = None
+            self._audio_fade = QVariantAnimation(self)
+            self._audio_fade.valueChanged.connect(self._set_audio_gain)
+            self._audio_fade.finished.connect(self._submit_audio_load)
+            self._audio_file_ready.connect(self._finish_audio_swap, Qt.ConnectionType.QueuedConnection)
+            self._audio_timeout = QTimer(self, singleShot=True, interval=3000)
+            self._audio_timeout.timeout.connect(lambda: self._finish_audio_swap(self._audio_swap))
         self._render = None
         self._get_proc = None
         self._frame_ready.connect(self.update, Qt.ConnectionType.QueuedConnection)
@@ -771,6 +786,17 @@ class VideoView(VideoSurface):
                 self._composition_needs_attach = True
             if event_id == self._mpv.MpvEventID.PLAYBACK_RESTART:
                 self._seek_done.emit()
+            if USE_IOSURFACE:
+                audio_entry = self._audio_entry
+                if event_id == self._mpv.MpvEventID.START_FILE:
+                    self._playing_entry = event.data.playlist_entry_id
+                elif event_id == self._mpv.MpvEventID.PLAYBACK_RESTART:
+                    self._last_audio_restart = self._playing_entry
+                    if audio_entry and audio_entry[0] == self._playing_entry:
+                        self._audio_file_ready.emit(audio_entry[1])
+                elif event_id == self._mpv.MpvEventID.END_FILE:
+                    if audio_entry and audio_entry[0] == event.data.playlist_entry_id:
+                        self._audio_file_ready.emit(audio_entry[1])
             if USE_D3D11:
                 self._on_native_file_event(event)
         except Exception:
@@ -821,10 +847,13 @@ class VideoView(VideoSurface):
     _preload_decoder = None
     _preload_url = None
 
-    def _decoder(self) -> str:
+    def _decoder(self) -> str | None:
         decoder = self._preload_decoder() if self._preload_decoder else ""
+        if decoder is None:
+            startup_log.mark("preload: decoder probe pending, given up")
+            return None
         startup_log.mark(f"decoder (preload): {decoder or 'default'}")
-        return decoder or ""
+        return decoder
 
     def _send_preload(self) -> None:
         if self._preload_waiting and self._preload_url is not None:
@@ -833,8 +862,10 @@ class VideoView(VideoSurface):
             if target is None:
                 startup_log.mark("preload: url not ready, given up")
                 return
-            self._preloaded = target
             decoder = self._decoder()
+            if decoder is None:
+                return
+            self._preloaded = target
             startup_log.mark("mpv: loadfile sent (preload)", once=True)
             self._loadfile(target, decoder)
 
@@ -911,26 +942,33 @@ class VideoView(VideoSurface):
             self._command("loadfile", url, "replace")
             return
 
+        audio_swap = self._audio_swap
+
         def track_replacement(error, data) -> None:         # mpv event thread
+            entry = data.get("playlist_entry_id") if isinstance(data, dict) else None
             if replacement is not None:
-                entry = data.get("playlist_entry_id") if isinstance(data, dict) else None
                 if not error and entry is not None:
                     self._replacement_entry = (entry, replacement)
                 else:
                     self._replacement_ready.emit(replacement)
+            if audio_swap is not None and audio_swap is self._audio_swap:
+                if error or entry is None or entry == self._last_audio_restart:
+                    self._audio_file_ready.emit(audio_swap)
+                else:
+                    self._audio_entry = (entry, audio_swap)
 
         def reply(error, data) -> None:                     # mpv event thread
             if not error:
                 track_replacement(error, data)
                 return
-            if replacement is None:
+            if replacement is None and audio_swap is None:
                 self._command("loadfile", url, "replace")
             else:
                 try:
                     self.player.command_async("loadfile", url, "replace",
                                               callback=track_replacement)
                 except Exception:
-                    self._replacement_ready.emit(replacement)
+                    track_replacement(True, None)
             if aid is not self._KEEP:
                 self.set_audio(aid)
             if sid is not self._KEEP:
@@ -1088,10 +1126,60 @@ class VideoView(VideoSurface):
 
     def set_volume(self, percent: int) -> None:
         """T66: 0–100."""
-        self._command("set", "volume", str(int(percent)))
+        if USE_IOSURFACE:
+            self._volume = int(percent)
+            self._apply_audio_volume()
+        else:
+            self._command("set", "volume", str(int(percent)))
 
     def set_mute(self, on: bool) -> None:
+        if USE_IOSURFACE:
+            self._muted = on
         self._command("set", "mute", "yes" if on else "no")
+
+    def fade_for_replacement(self, load, *, outgoing_audio: bool) -> None:
+        """Ramp across a file replacement while leaving mpv in charge of A/V timing."""
+        self._audio_fade.stop()
+        self._audio_timeout.stop()
+        self._audio_swap = object()
+        self._audio_entry = None
+        self._audio_load = load
+        audible = outgoing_audio and self._volume and not self._muted and not self._state.get("pause")
+        if audible and self._audio_gain:
+            self._ramp_audio(0.0, 24)
+        else:
+            self._submit_audio_load()
+
+    def _ramp_audio(self, gain: float, duration: int) -> None:
+        with QSignalBlocker(self._audio_fade):
+            self._audio_fade.setDuration(duration)
+            self._audio_fade.setStartValue(self._audio_gain)
+            self._audio_fade.setEndValue(gain)
+            self._audio_fade.setCurrentTime(0)
+        self._audio_fade.start()
+
+    def _set_audio_gain(self, gain: float) -> None:
+        self._audio_gain = gain
+        self._apply_audio_volume()
+
+    def _apply_audio_volume(self) -> None:
+        self._set("volume", f"{self._volume * self._audio_gain:.3f}")
+
+    def _submit_audio_load(self) -> None:
+        load, self._audio_load = self._audio_load, None
+        if load is None:
+            return
+        self._set_audio_gain(0.0)
+        self._audio_timeout.start()
+        if not load():
+            self._finish_audio_swap(self._audio_swap)
+
+    def _finish_audio_swap(self, swap) -> None:
+        if swap is None or swap is not self._audio_swap:
+            return
+        self._audio_timeout.stop()
+        self._audio_swap = self._audio_entry = None
+        self._ramp_audio(1.0, 40)
 
     def seek_relative(self, delta: float) -> None:
         self._command("seek", f"{delta:.6f}", "relative+exact")

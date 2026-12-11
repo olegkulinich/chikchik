@@ -16,6 +16,47 @@
 
 using ResizeCallback = void (*)(double, double, double *, double *);
 using ResizeNotice = void (*)();
+using ScrollCallback = bool (*)(double, double, double, double, int, bool);
+
+enum class ScrollPhase { Wheel, Begin, Update, End, Momentum };
+
+extern "C" void *chik_layer_monitor_scroll(void *viewPointer, ScrollCallback callback)
+{
+    __weak NSView *view = (__bridge NSView *)viewPointer;
+    id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
+                                                       handler:^NSEvent *(NSEvent *event) {
+        NSWindow *window = view.window;
+        if (!window.isKeyWindow || (event.window && event.window != window))
+            return event;
+
+        const NSEventPhase phase = event.phase;
+        const NSEventPhase momentum = event.momentumPhase;
+        if (phase == NSEventPhaseMayBegin)
+            return event;
+
+        ScrollPhase scroll = ScrollPhase::Wheel;
+        if ((phase | momentum) & (NSEventPhaseEnded | NSEventPhaseCancelled))
+            scroll = ScrollPhase::End;
+        else if (momentum != NSEventPhaseNone)
+            scroll = ScrollPhase::Momentum;
+        else if (phase & NSEventPhaseBegan)
+            scroll = ScrollPhase::Begin;
+        else if (phase != NSEventPhaseNone)
+            scroll = ScrollPhase::Update;
+
+        const bool handled = callback(event.scrollingDeltaX, event.scrollingDeltaY,
+                                      event.deltaX, event.deltaY, static_cast<int>(scroll),
+                                      event.isDirectionInvertedFromDevice);
+        return handled ? nil : event;
+    }];
+    return (__bridge_retained void *)monitor;
+}
+
+extern "C" void chik_layer_remove_scroll_monitor(void *pointer)
+{
+    if (pointer)
+        [NSEvent removeMonitor:(__bridge_transfer id)pointer];
+}
 
 @interface ChikChikResizeDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, weak) id<NSWindowDelegate> original;

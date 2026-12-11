@@ -277,12 +277,18 @@ class FullscreenObserver:
         _set_frame(window, _selector(b"setFrame:display:animate:"), frame, False, False)
 
     def restore_windowed_focus(self):
+        self.restore_control_tracking(restore_responder=True)
+
+    def restore_control_tracking(self, *, restore_responder=False):
         window = self._window()
         app = _message(_class(b"NSApplication"), _selector(b"sharedApplication"))
         key_window = _message(app, _selector(b"keyWindow"))
-        if (window and not self.active and _get_bool(app, _selector(b"isActive"))
+        if (window and _get_bool(app, _selector(b"isActive"))
                 and key_window in (None, window)):
-            self._focus_window(window)
+            if restore_responder or not self.is_key_window():
+                self._focus_window(window)
+            _send_void(self._view_id(), _selector(b"updateTrackingAreas"))
+            _set_bool(window, _selector(b"setAcceptsMouseMovedEvents:"), True)
 
     def enter_steps(self):
         window = self._window()
