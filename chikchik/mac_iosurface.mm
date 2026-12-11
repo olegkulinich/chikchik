@@ -328,6 +328,18 @@ struct Renderer {
             fprintf(stderr, "iosurface.create_error\n");
             return;
         }
+        static CFPropertyListRef videoProfile = []() -> CFPropertyListRef {
+            if (@available(macOS 15.0, *)) {
+                CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceCoreMedia709);
+                if (space) {
+                    CFPropertyListRef profile = CGColorSpaceCopyPropertyList(space);
+                    CGColorSpaceRelease(space);
+                    return profile;
+                }
+            }
+            return nullptr;
+        }();
+        if (videoProfile) IOSurfaceSetValue(surface, kIOSurfaceColorSpace, videoProfile);
         glBindTexture(GL_TEXTURE_RECTANGLE, texture);
         CGLError error = CGLTexImageIOSurface2D(context, GL_TEXTURE_RECTANGLE, GL_RGBA8,
             width, height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, surface, 0);
