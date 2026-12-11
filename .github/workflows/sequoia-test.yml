@@ -23,13 +23,33 @@ jobs:
         run: |
           [[ "$(uname -m)" == arm64 ]]
           sw_vers
-          brew install mpv ffmpeg-full
+          brew install mpv pkgconf x264 zimg
           python -m pip install 'PySide6==6.10.1' 'python-mpv==1.0.8' 'pyinstaller==6.22.3'
+      - name: Build FFmpeg for macOS 15
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output ffmpeg-9.1.tar.xz https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+          printf '%s  %s\n' 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 ffmpeg-9.1.tar.xz | shasum -a 256 -c -
+          tar -xf ffmpeg-9.1.tar.xz
+          cd ffmpeg-9.1
+          export PKG_CONFIG_PATH="$(brew --prefix x264)/lib/pkgconfig:$(brew --prefix zimg)/lib/pkgconfig"
+          ./configure --prefix="$RUNNER_TEMP/media" --disable-autodetect --disable-doc \
+            --disable-debug --disable-ffplay --enable-gpl --enable-libx264 --enable-libzimg \
+            --enable-videotoolbox --enable-audiotoolbox
+          make -s -j"$(sysctl -n hw.logicalcpu)"
+          make -s install
+          mkdir -p "$RUNNER_TEMP/media-notices"
+          cp COPYING.GPLv2 LICENSE.md "$RUNNER_TEMP/media-notices/"
+          "$RUNNER_TEMP/media/bin/ffmpeg" -version > "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
+          printf '\nSource: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\n' >> "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
       - name: Build and inspect the app
         run: |
           python packaging/macos/build.py \
             --mpv-prefix "$(brew --prefix mpv)" \
-            --ffmpeg-prefix "$(brew --prefix ffmpeg-full)"
+            --ffmpeg-prefix "$RUNNER_TEMP/media" \
+            --media-notices "$RUNNER_TEMP/media-notices"
       - name: Smoke-test bundled FFmpeg and archive the app
         run: |
           app=dist/macos/ChikChik.app
