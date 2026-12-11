@@ -1632,9 +1632,10 @@ class MainWindow(QMainWindow):
             self._root.insertWidget(0, self._window_title)
         self.bottom_bar.hide()
         self._panels_layout.removeWidget(self.bottom_bar)
-        transport.setContentsMargins(theme.HGAP, 1, theme.HGAP, 0)
-        # One pixel for the top divider and 36 for the ruler.
-        self.transport_bar.setFixedHeight(37)
+        bottom_inset = 1 if sys.platform == "darwin" else 0
+        transport.setContentsMargins(theme.HGAP, 1, theme.HGAP, bottom_inset)
+        # The ruler keeps its full height between the top divider and the macOS window outline.
+        self.transport_bar.setFixedHeight(37 + bottom_inset)
         self.transport_bar.setObjectName("WindowTransport")
         self.transport_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         transport.removeWidget(self.loop_button)
