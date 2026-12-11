@@ -2,12 +2,12 @@
 
 **Find the moment. Trim it, crop it, export it.**
 
-ChikChik! is a lightweight Windows video viewer with frame-by-frame scrubbing and quick export tools. Open a short .mp4 clip, ProRes 4444XQ render, a PNG sequence, or a feature-length MKV and start working directly in the viewer.
+ChikChik! is a lightweight video viewer for Windows and macOS. Scrub long MKVs, ProRes renders, and PNG sequences frame by frame. Trim and crop the shot, then export it to MP4, GIF, or a PNG sequence.
 
 - **Pull a reference from a film.** Jump to the scene on the timeline, scrub frame by frame to find the cut, then trim and crop the clip and export it as an MP4, GIF, or PNG sequence.
 - **Turn a render sequence into a preview.** Open any PNG in the sequence, set the frame rate, and export a smaller MP4 to share.
 
-[Download ChikChik! for Windows](https://github.com/olegkulinich/chikchik/releases/latest)
+[Download ChikChik! for Windows or macOS](https://github.com/olegkulinich/chikchik/releases/latest)
 
 https://github.com/user-attachments/assets/59ae083b-e37c-4e13-9830-47ca2c9894f6
 
@@ -17,7 +17,7 @@ Open a feature-length MKV and jump to the scene on the timeline. Scroll over the
 
 ## Trim, crop, and export
 
-Use **I** and **O** to mark the range. Scroll over the picture to zoom in and press **C** to crop. Choose the export format, scale and frame rate, then hit Export. Use **Ctrl+C** when you just need the current frame.
+Use **I** and **O** to mark the range. Scroll over the picture to zoom in and press **C** to crop. Press **E** to open Export Settings. Choose the format, scale and frame rate, then click **Export**. To copy the current frame, press **Ctrl+C** on Windows or **⌘C** on macOS.
 
 ## Keep a video reference in view 
 
@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/1e89c8df-1919-44f1-b2af-e53c1379f514
 
 ## Time input
 
-Timecode starts at the beginning of the clip. **Ctrl+click** the hourglass to switch between timecode and frame numbers.
+Timecode starts at the beginning of the clip. Click the clock to switch between timecode and frame numbers.
 
 | Input         | Meaning                                                                                          |
 | ------------- | ------------------------------------------------------------------------------------------------ |
@@ -56,7 +56,7 @@ If macOS blocks the first launch because it cannot verify the developer, go to *
 
 ### Updates
 
-ChikChik checks GitHub for updates once a day by default. You can turn off automatic checks or check manually in **Settings → Updates**.
+ChikChik checks GitHub for updates once a day by default. The update button opens the release page in your browser. You can turn off automatic checks or check manually in **Settings → Updates**.
 
 ## Build from source
 
