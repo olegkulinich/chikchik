@@ -169,16 +169,16 @@ def load_fonts(app: QApplication) -> None:
 
 
 def app_icon() -> QIcon:
-    """T30: Fluent Emoji 3D ✂️ (icon.ico, all sizes); the emoji font as a fallback."""
+    """Load the Fluent Emoji 3D app icon, with a glyph fallback."""
     path = asset_path("icons/icon.ico", "icon.ico")
     if path.exists():
         icon = QIcon(str(path))
         if not icon.isNull():
             return icon
-    return emoji_icon()
+    return emoji_icon("✌️")
 
 
-def emoji_icon(emoji: str = "✂️", size: int = 256) -> QIcon:
+def emoji_icon(emoji: str, size: int = 256) -> QIcon:
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
