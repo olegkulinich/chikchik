@@ -1663,13 +1663,20 @@ class MainWindow(QMainWindow):
         transport.addWidget(self._export_settings)
         transport.addSpacing(2)
         transport.addWidget(self.export_button)
-        for control in (self.play_button, self.export_button):
-            # Center these controls one pixel below the timecode and ruler.
-            slot = QWidget(self.transport_bar)
-            transport.replaceWidget(control, slot)
-            layout = QVBoxLayout(slot)
-            layout.setContentsMargins(0, 2, 0, 0)
-            layout.addWidget(control)
+        if sys.platform == "darwin":
+            for control in (self.play_button, self.time_field, self.timeline,
+                            self.loop_button, self._export_settings, self.export_button):
+                # Center the widget itself without Cocoa's layout-item insets.
+                control.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
+                transport.setAlignment(control, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            for control in (self.play_button, self.export_button):
+                # Center these controls one pixel below the timecode and ruler.
+                slot = QWidget(self.transport_bar)
+                transport.replaceWidget(control, slot)
+                layout = QVBoxLayout(slot)
+                layout.setContentsMargins(0, 2, 0, 0)
+                layout.addWidget(control)
 
         self._export_panel = _PillPanel(self._central)
         export = QHBoxLayout(self._export_panel)
