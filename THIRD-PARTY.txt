@@ -26,7 +26,7 @@ Python 3.14.3 - Python Software Foundation License
 Inter typeface - SIL Open Font License 1.1
   License: licenses\LICENSE-Inter.txt
 
-Fluent Emoji (3D: scissors, victory hand) - MIT License, (c) Microsoft Corporation
-  Files:   icon.ico, gif.ico (app and Explorer menu icons)
+Fluent Emoji (3D: victory hand) - MIT License, (c) Microsoft Corporation
+  Files:   icon.ico, icon.icns, gif.ico (app and Explorer menu icons)
   License: licenses\LICENSE-FluentEmoji.txt
   Source:  https://github.com/microsoft/fluentui-emoji

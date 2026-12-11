@@ -1,6 +1,6 @@
-"""T30: build icon.ico (app, ✂️) and gif.ico (✌️) in assets/icons from the Fluent Emoji 3D PNGs.
+"""Build the Windows and macOS ✌️ icons from Microsoft Fluent Emoji 3D.
 
-Dev-only (needs Pillow); the .ico files are committed, the build doesn't run this.
+Dev-only (needs Pillow). Builds use the committed icons in assets/icons.
     python tools/make_icons.py
 """
 from pathlib import Path
@@ -32,5 +32,7 @@ def write_ico(source: Path, target: Path) -> None:
 
 
 if __name__ == "__main__":
-    write_ico(ICONS / "scissors_3d.png", ICONS / "icon.ico")
-    write_ico(ICONS / "victory_hand_3d.png", ICONS / "gif.ico")
+    source = ICONS / "victory_hand_3d.png"
+    write_ico(source, ICONS / "icon.ico")
+    with Image.open(source) as image:
+        image.convert("RGBA").save(ICONS / "icon.icns")
