@@ -1562,8 +1562,11 @@ class _PopoverTitle(QLabel):
         with QPainter(self) as painter:
             painter.setPen(QColor(theme.DIM))
             text = self.text()
-            bounds = painter.fontMetrics().tightBoundingRect(text)
-            origin = QRectF(self.contentsRect()).center() - QRectF(bounds).center()
+            metrics = painter.fontMetrics()
+            center = QRectF(self.contentsRect()).center()
+            # Align the capitals between the rules; descenders extend below the baseline.
+            origin = QPointF(center.x() - QRectF(metrics.tightBoundingRect(text)).center().x(),
+                             center.y() + metrics.capHeight() / 2)
             painter.drawText(origin, text)
 
 
