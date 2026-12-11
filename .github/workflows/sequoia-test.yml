@@ -1,0 +1,51 @@
+name: macOS Sequoia test package
+
+on:
+  push:
+    branches: [test/macos-sequoia]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: arm64
+      - name: Install Sequoia dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          [[ "$(uname -m)" == arm64 ]]
+          sw_vers
+          brew install mpv ffmpeg-full
+          python -m pip install 'PySide6==6.10.1' 'python-mpv==1.0.8' 'pyinstaller==6.22.3'
+      - name: Build and inspect the app
+        run: |
+          python packaging/macos/build.py \
+            --mpv-prefix "$(brew --prefix mpv)" \
+            --ffmpeg-prefix "$(brew --prefix ffmpeg-full)"
+      - name: Smoke-test bundled FFmpeg and archive the app
+        run: |
+          app=dist/macos/ChikChik.app
+          tools="$app/Contents/Frameworks/ffmpeg"
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$tools/ffmpeg" -hide_banner -loglevel error \
+            -f lavfi -i testsrc2=size=320x180:rate=24 -t 1 -c:v libx264 "$RUNNER_TEMP/chikchik-test.mp4"
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$tools/ffprobe" -v error \
+            -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$RUNNER_TEMP/chikchik-test.mp4" |
+            grep -x h264
+          mkdir -p artifact
+          ditto -c -k --keepParent "$app" artifact/ChikChik-macOS-Sequoia-arm64-test.zip
+          cd artifact
+          shasum -a 256 ChikChik-macOS-Sequoia-arm64-test.zip > ChikChik-macOS-Sequoia-arm64-test.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChikChik-macOS-Sequoia-arm64-test
+          path: artifact/
+          if-no-files-found: error
+          compression-level: 0
