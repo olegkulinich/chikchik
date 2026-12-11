@@ -1,6 +1,8 @@
 """Settings and Hotkeys popovers."""
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
@@ -35,11 +37,16 @@ class SettingsPopover(Popover):
             self._settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self._settings_scroll.setWidgetResizable(True)
             self._settings_content = QWidget()
-            self._settings_content.setObjectName("SettingsContent")
+            if sys.platform != "darwin":
+                self._settings_content.setObjectName("SettingsContent")
             self._settings_root = QVBoxLayout(self._settings_content)
             self._settings_root.setContentsMargins(0, 0, 0, 0)
             self._settings_root.setSpacing(0)
             self._settings_scroll.setWidget(self._settings_content)
+            if sys.platform == "darwin":
+                # Let the rounded panel paint behind the scroll contents.
+                self._settings_content.setAutoFillBackground(False)
+                self._settings_scroll.viewport().setAutoFillBackground(False)
             self.body.addWidget(self._settings_scroll)
         self._settings_body = self._settings_section()
 

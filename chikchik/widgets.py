@@ -1553,8 +1553,28 @@ class _PopoverClose(QPushButton):
         size = theme.CAPTION_GLYPH_SIZE
         target = QRect((self.width() - size) // 2, (self.height() - size) // 2, size, size)
         with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawImage(target, theme.caption_glyph("close", self.underMouse()))
+            if sys.platform == "darwin":
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(QPen(QColor("#FFFFFF" if self.underMouse() else theme.V2_RULER), 1))
+                glyph = QRectF(target).adjusted(0.75, 0.75, -0.75, -0.75)
+                painter.drawLine(glyph.topLeft(), glyph.bottomRight())
+                painter.drawLine(glyph.topRight(), glyph.bottomLeft())
+            else:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(target, theme.caption_glyph("close", self.underMouse()))
+
+
+class _PopoverTitle(QLabel):
+    def paintEvent(self, event) -> None:
+        with QPainter(self) as painter:
+            painter.setPen(QColor(theme.DIM))
+            text = self.text()
+            metrics = painter.fontMetrics()
+            center = QRectF(self.contentsRect()).center()
+            # Align the capitals between the rules; descenders extend below the baseline.
+            origin = QPointF(center.x() - QRectF(metrics.tightBoundingRect(text)).center().x(),
+                             center.y() + metrics.capHeight() / 2)
+            painter.drawText(origin, text)
 
 
 class Popover(QFrame):
@@ -1597,7 +1617,8 @@ class Popover(QFrame):
             self.body.setContentsMargins(theme.GAP2, 12, theme.GAP2, theme.GAP2)
         self.body.setSpacing(6)
         # 12.9: title centred, ✕ on its line at the right (title colour, lighter on hover)
-        header = dim_label(title)
+        mac_v2 = self.v2 and sys.platform == "darwin"
+        header = _PopoverTitle(title) if mac_v2 else dim_label(title)
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row = QHBoxLayout()
         row.setContentsMargins(8 if self.v2 else 0, 0, 8 if self.v2 else 0, 0)
@@ -1611,6 +1632,9 @@ class Popover(QFrame):
             close.setText("")
             close.setAccessibleName("Close")
             header.setFixedHeight(self.V2_BAR_HEIGHT)
+            if mac_v2:
+                for widget in (header, close):
+                    widget.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
         elif _glyph_font():
             font = QFont(_glyph_font())
             font.setPixelSize(12)

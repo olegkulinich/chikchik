@@ -1,0 +1,85 @@
+name: macOS ARM64 package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: arm64
+      - name: Install Sequoia dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          [[ "$(uname -m)" == arm64 ]]
+          sw_vers
+          brew install mpv pkgconf x264 zimg
+          python -m pip install 'PySide6==6.10.1' 'python-mpv==1.0.8' 'pyinstaller==6.22.3'
+      - name: Build FFmpeg for macOS 15
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output ffmpeg-9.1.tar.xz https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+          printf '%s  %s\n' 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 ffmpeg-9.1.tar.xz | shasum -a 256 -c -
+          tar -xf ffmpeg-9.1.tar.xz
+          cd ffmpeg-9.1
+          export PKG_CONFIG_PATH="$(brew --prefix x264)/lib/pkgconfig:$(brew --prefix zimg)/lib/pkgconfig"
+          ./configure --prefix="$RUNNER_TEMP/media" --disable-autodetect --disable-doc \
+            --disable-debug --disable-ffplay --enable-gpl --enable-libx264 --enable-libzimg \
+            --enable-videotoolbox --enable-audiotoolbox --enable-zlib \
+            --enable-encoder=gif,png,aac,prores_ks --enable-decoder=png
+          make -s -j"$(sysctl -n hw.logicalcpu)"
+          make -s install
+          mkdir -p "$RUNNER_TEMP/media-notices"
+          cp COPYING.GPLv2 LICENSE.md "$RUNNER_TEMP/media-notices/"
+          "$RUNNER_TEMP/media/bin/ffmpeg" -version > "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
+          printf '\nSource: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\n' >> "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
+      - name: Build and inspect the app
+        run: |
+          python packaging/macos/build.py \
+            --mpv-prefix "$(brew --prefix mpv)" \
+            --ffmpeg-prefix "$RUNNER_TEMP/media" \
+            --media-notices "$RUNNER_TEMP/media-notices"
+      - name: Test GIF, PNG and MP4 from ProRes and archive the app
+        run: |
+          app=dist/macos/ChikChik.app
+          tools="$app/Contents/Frameworks/ffmpeg"
+          ffmpeg() { env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$tools/ffmpeg" -hide_banner -loglevel error "$@"; }
+          stream_codecs() { env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$tools/ffprobe" -v error -show_entries stream=codec_name -of csv=p=0 "$1"; }
+          input="$RUNNER_TEMP/input.mov"
+          palette="$RUNNER_TEMP/palette.png"
+          gif="$RUNNER_TEMP/crop.gif"
+          mp4="$RUNNER_TEMP/crop.mp4"
+          chain='crop=240:160:40:10,scale=120:80,fps=12'
+          ffmpeg -f lavfi -i testsrc2=size=320x180:rate=24 -f lavfi -i sine=frequency=440 \
+            -t 1 -c:v prores_ks -profile:v 5 -pix_fmt yuv444p10le -c:a pcm_s16le "$input"
+          ffmpeg -i "$input" -filter_complex "[0:v]${chain},split[a][b];[a]palettegen[p]" \
+            -map '[p]' -update 1 -frames:v 1 "$palette" -map '[b]' -f null -
+          ffmpeg -i "$input" -i "$palette" -filter_complex "[0:v]${chain}[x];[x][1:v]paletteuse" \
+            -an -f gif "$gif"
+          ffmpeg -i "$input" -vf "$chain" -c:v libx264 -pix_fmt yuv420p -c:a aac "$mp4"
+          stream_codecs "$palette" | grep -x png
+          stream_codecs "$gif" | grep -x gif
+          codecs="$(stream_codecs "$mp4")"
+          grep -x h264 <<< "$codecs"
+          grep -x aac <<< "$codecs"
+          mkdir -p artifact
+          ditto -c -k --keepParent "$app" artifact/ChikChik-macOS-Sequoia-arm64-test.zip
+          cd artifact
+          shasum -a 256 ChikChik-macOS-Sequoia-arm64-test.zip > ChikChik-macOS-Sequoia-arm64-test.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChikChik-macOS-Sequoia-arm64-test
+          path: artifact/
+          if-no-files-found: error
+          compression-level: 0
