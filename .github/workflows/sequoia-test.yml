@@ -1,8 +1,7 @@
-name: macOS Sequoia test package
+name: macOS ARM64 package
 
 on:
-  push:
-    branches: [test/macos-sequoia]
+  workflow_dispatch:
 
 permissions:
   contents: read
