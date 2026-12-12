@@ -265,8 +265,8 @@ class SettingsPopover(Popover):
 
     def _error_tip(self) -> str:
         tip = "Try again — check your connection or firewall"
-        if updates.is_test_source() and self.checker is not None and self.checker.last_error:
-            tip += "\n" + self.checker.last_error          # QTC_UPDATE_URL only
+        if self.checker is not None and self.checker.last_error:
+            tip += "\n" + self.checker.last_error
         return tip
 
     def _reset_update_button(self) -> None:

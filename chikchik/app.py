@@ -173,7 +173,9 @@ def main() -> int:
 
     theme.load_fonts(app)
     app.setStyleSheet(theme.stylesheet())
-    app.setWindowIcon(theme.app_icon())
+    # Keep the bundle ICNS in the Dock instead of replacing it with the Windows ICO.
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        app.setWindowIcon(theme.app_icon())
     startup_log.mark("theme: fonts, stylesheet, icon")
 
     from .backend import executable

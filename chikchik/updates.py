@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import threading
 
 from PySide6.QtCore import QObject, Signal
@@ -84,7 +85,15 @@ def fetch(url: str) -> tuple[str, str]:
             "Accept": "application/vnd.github+json",
             "User-Agent": f"ChikChik/{VERSION}",
         })
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        context = None
+        if sys.platform == "darwin" and url.lower().startswith("https://"):
+            import ssl
+
+            # The bundled OpenSSL defaults may point to the build machine's Python.
+            context = ssl.create_default_context()
+            if not context.get_ca_certs() and os.path.isfile("/etc/ssl/cert.pem"):
+                context.load_verify_locations(cafile="/etc/ssl/cert.pem")
+        with urllib.request.urlopen(request, timeout=TIMEOUT, context=context) as response:
             data = json.loads(response.read(1_000_000).decode("utf-8-sig"))
     version = clean_version(str(data.get("tag_name", "")))
     if not version:
@@ -103,7 +112,7 @@ class UpdateChecker(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.busy = False
-        self.last_error = ""     # shown in the Can't Connect tooltip with a test source
+        self.last_error = ""     # shown in the Can't Connect tooltip
         self.finished.connect(self._done)   # first slot: busy is off before the others run
 
     def _done(self, *_args) -> None:

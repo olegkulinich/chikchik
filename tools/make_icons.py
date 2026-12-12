@@ -1,6 +1,6 @@
 """Build the Windows and macOS ✌️ icons from Microsoft Fluent Emoji 3D.
 
-Dev-only (needs Pillow). Builds use the committed icons in assets/icons.
+Dev-only (needs Pillow and PySide6). Builds use the committed icons in assets/icons.
     python tools/make_icons.py
 """
 from pathlib import Path
@@ -34,5 +34,5 @@ def write_ico(source: Path, target: Path) -> None:
 if __name__ == "__main__":
     source = ICONS / "victory_hand_3d.png"
     write_ico(source, ICONS / "icon.ico")
-    with Image.open(source) as image:
-        image.convert("RGBA").save(ICONS / "icon.icns")
+    import runpy
+    runpy.run_path(str(ROOT / "tools" / "make_mac_icon.py"))
