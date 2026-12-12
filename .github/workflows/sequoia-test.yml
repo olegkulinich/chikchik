@@ -23,7 +23,7 @@ jobs:
           [[ "$(uname -m)" == arm64 ]]
           sw_vers
           brew install mpv pkgconf x264 zimg
-          python -m pip install 'PySide6==6.10.1' 'python-mpv==1.0.8' 'pyinstaller==6.22.3'
+          python -m pip install 'PySide6==6.10.3' 'python-mpv==1.0.8' 'pyinstaller==6.22.3'
       - name: Collect runtime license texts
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"

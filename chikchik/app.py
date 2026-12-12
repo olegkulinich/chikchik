@@ -23,7 +23,7 @@ if startup_log.ENABLED:          # which hidden switches this run had (bench var
                          or k == "QT_OPENGL")
     startup_log.mark(f"env: {_switches or '-'}")
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -31,6 +31,58 @@ from .version import VERSION
 
 startup_log.mark("python: PySide6 imported")
 startup_log.cpu("PySide6 imported")
+
+
+class MacApplication(QApplication):
+    """Queue Finder requests until the player and any CLI file are ready."""
+
+    def __init__(self, arguments):
+        self._pending_files = []
+        self._player = None
+        self._opening = False
+        super().__init__(arguments)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.FileOpen and event.file():
+            self._pending_files.append(Path(event.file()))
+            self._drain_files()
+            return True
+        return super().event(event)
+
+    def bind_player(self, window):
+        self._player = window
+        self._drain_files()
+
+    def _drain_files(self):
+        window = self._player
+        if window is None or self._opening:
+            return
+        self._opening = True
+        try:
+            while self._pending_files:
+                path = self._pending_files.pop(0)
+                if window.source is None and window.worker is None:
+                    window.open_path(path)
+                else:
+                    self._new_instance(path)
+        finally:
+            self._opening = False
+
+    def _new_instance(self, path):
+        from PySide6.QtCore import QProcess
+
+        # Use the exact running bundle, even with several versions installed.
+        # --args passes the path via argv rather than another Finder event.
+        if getattr(sys, "frozen", False):
+            bundle = Path(sys.executable).parents[2]
+            program = "/usr/bin/open"
+            args = ["-n", "-a", str(bundle), "--args", str(path)]
+        else:
+            program = sys.executable
+            args = [str(Path(__file__).resolve().parents[1] / "app.py"), str(path)]
+        started, _ = QProcess.startDetached(program, args)
+        if not started:
+            QMessageBox.warning(self._player, "ChikChik!", f"Could not open a new window for {path.name}.")
 
 
 def install_qt_trace() -> None:
@@ -103,7 +155,7 @@ def main() -> int:
         QSurfaceFormat.setDefaultFormat(fmt)
         QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
-    app = QApplication(sys.argv)
+    app = MacApplication(sys.argv) if sys.platform == "darwin" else QApplication(sys.argv)
     if sys.platform == "darwin":
         from .mac_relative_drag import install
         install(app)
@@ -211,6 +263,8 @@ def main() -> int:
     if paths:
         window.open_path(Path(paths[0]), probe=probe)
         startup_log.mark("open_path returned")
+    if isinstance(app, MacApplication):
+        app.bind_player(window)
     if gif:          # after open_path: it sets the default format (T25)
         window.set_format("gif")
     if startup_log.ENABLED:
