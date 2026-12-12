@@ -84,6 +84,8 @@ python -m PyInstaller ^
 if errorlevel 1 goto error
 
 set OUT=dist\ChikChik
+python packaging\windows\collect_licenses.py "%OUT%\licenses"
+if errorlevel 1 goto error
 rem Always ship the DLL as mpv-2.dll: python-mpv looks for that name first,
 rem so ours wins over any mpv-2.dll another program put into PATH.
 copy /y "%MPV_DLL%" "%OUT%\mpv-2.dll" >nul

@@ -1228,8 +1228,6 @@ class MainWindow(QMainWindow):
         self._mac_fullscreen_observer = None
         self._mac_scroll_target = None
         self._mac_fs_pending = None
-        self._hover_trace_until = 0.0
-        self._hover_trace_last = None
         self._minimize_after_fullscreen = False
         self._fullscreen_scrub_field: Field | None = None
         self._overlay_cursor_sync = QTimer(self)
@@ -4201,8 +4199,6 @@ class MainWindow(QMainWindow):
                 if self._v2_layout:
                     if not entering:
                         self._window_title._align_native_caption()
-                        self._hover_trace_until = time.monotonic() + 12
-                        self._hover_trace_last = None
                     QTimer.singleShot(0, self, self._restore_mac_control_tracking)
             else:
                 if fs_trace.STAGED:
@@ -5252,12 +5248,6 @@ class MainWindow(QMainWindow):
                 candidate = candidate.parentWidget()
             if isinstance(candidate, QPushButton) and candidate.isEnabled():
                 hovered = candidate
-        if time.monotonic() < self._hover_trace_until:
-            state = (active, self.isActiveWindow(), popup is not None, self._press_origin,
-                     hovered.objectName() if hovered else None)
-            if state != self._hover_trace_last:
-                self._hover_trace_last = state
-                print("fullscreen exit hover (native key, Qt active, popup, press, button)", state, flush=True)
         # Changing the AppKit window style can drop Qt enter/leave events.
         for button in self._central.findChildren(QPushButton):
             over = button is hovered

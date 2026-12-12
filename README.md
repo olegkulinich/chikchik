@@ -63,9 +63,11 @@ ChikChik checks GitHub for updates once a day by default. The update button open
 
 ## Build from source
 
-On Windows, install 64-bit Python 3.14 and Inno Setup 6. Place `libmpv-2.dll` and `LICENSE.LGPL` from the linked libmpv LGPL build in the repository root. Copy `ffmpeg.exe`, `ffprobe.exe`, and `LICENSE` from the linked FFmpeg essentials build into `ffmpeg/`. See [THIRD-PARTY.txt](THIRD-PARTY.txt) for both downloads.
+**Windows.** Install 64-bit Python 3.14 and Inno Setup 6. Place `libmpv-2.dll` and `LICENSE.LGPL` from the linked libmpv LGPL build in the repository root. Copy `ffmpeg.exe`, `ffprobe.exe`, and `LICENSE` from the linked FFmpeg essentials build into `ffmpeg/`. See [THIRD-PARTY.txt](THIRD-PARTY.txt) for both downloads.
 
-Run `build.bat` to create the installer in `dist/`. Launch from source with `python app.py`. Application modules are in [`chikchik/`](chikchik/), Windows packaging files are in [`packaging/windows/`](packaging/windows/), and app icons and fonts are in [`assets/`](assets/). The [GitHub Actions workflow](.github/workflows/build.yml) pins the versions and shows how the release build is assembled.
+Run `build.bat` to create the installer in `dist/`. To run from source after setup, use `.venv\Scripts\python.exe app.py`. Application modules are in [`chikchik/`](chikchik/), Windows packaging files are in [`packaging/windows/`](packaging/windows/), and app icons and fonts are in [`assets/`](assets/). The [GitHub Actions workflow](.github/workflows/build.yml) pins the versions and shows how the release build is assembled.
+
+**macOS (Apple Silicon).** Follow the [macOS workflow](.github/workflows/sequoia-test.yml) on macOS 15 with Xcode Command Line Tools, Homebrew and native arm64 Python 3.13. It installs dependencies, builds FFmpeg and runs [build.py](packaging/macos/build.py) to create `dist/macos/ChikChik.app`. To rebuild with a different libmpv or FFmpeg installation, pass its prefix via `--mpv-prefix` or `--ffmpeg-prefix` in the build step.
 
 ## License
 

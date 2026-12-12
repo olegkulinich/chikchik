@@ -18,10 +18,16 @@ Qt 6.12 / PySide6 6.12.0 - GNU LGPL v3
   PySide6: https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.0-src/
 
 python-mpv 1.0.8 - GNU GPL v2 or later / LGPL v2.1 or later
+  License: licenses\python-mpv\LICENSE.GPL and licenses\python-mpv\LICENSE.LGPL
   Source:  https://github.com/jaseg/python-mpv/tree/v1.0.8
 
 Python 3.14.3 - Python Software Foundation License
+  License: licenses\CPython-LICENSE.txt
   Source:  https://www.python.org/downloads/release/python-3143/
+
+PyInstaller 6.22.3 - GNU GPL v2 or later with the bootloader exception
+  License: licenses\pyinstaller\COPYING.txt
+  Source:  https://github.com/pyinstaller/pyinstaller/tree/v6.22.3
 
 Inter typeface - SIL Open Font License 1.1
   License: licenses\LICENSE-Inter.txt
@@ -52,10 +58,10 @@ libmpv 0.42.0 (Homebrew) and its linked libraries
   Source and build: homebrew/mpv/mpv.rb and the other bundled formula recipes.
   License notices: homebrew/mpv and the corresponding dependency directories.
 
-Qt and PySide6/Shiboken6 6.10.1
+Qt and PySide6/Shiboken6 6.10.3
   License: see LICENSE.LGPL-3.0 and LICENSE for the GNU LGPL and GPL.
-  Qt:      https://download.qt.io/official_releases/qt/6.10/6.10.1/single/
-  PySide6: https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.10.1-src/
+  Qt:      https://download.qt.io/archive/qt/6.10/6.10.3/single/
+  PySide6: https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.10.3-src/
 
 CPython
   License and exact source version: see media/CPython-LICENSE.txt and
