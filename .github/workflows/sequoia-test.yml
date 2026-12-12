@@ -24,6 +24,23 @@ jobs:
           sw_vers
           brew install mpv pkgconf x264 zimg
           python -m pip install 'PySide6==6.10.1' 'python-mpv==1.0.8' 'pyinstaller==6.22.3'
+      - name: Collect runtime license texts
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          notices="$RUNNER_TEMP/media-notices"
+          mkdir -p "$notices"
+          python_version="$(python -c 'import platform; print(platform.python_version())')"
+          python_source="https://www.python.org/ftp/python/$python_version/Python-$python_version.tar.xz"
+          curl --fail --location --retry 3 --output "$notices/CPython-LICENSE.txt" \
+            "https://raw.githubusercontent.com/python/cpython/v$python_version/LICENSE"
+          printf '%s\n' "$python_source" > "$notices/CPython-source.txt"
+          brew fetch --build-from-source glib
+          glib_prefix="$(brew --prefix glib)"
+          glib_version="$(basename "$(cd "$glib_prefix" && pwd -P)")"
+          tar -xOf "$(brew --cache --build-from-source glib)" "glib-${glib_version%%_*}/LICENSES/LGPL-2.1-or-later.txt" \
+            > "$notices/GLib-COPYING.txt"
+          test -s "$notices/GLib-COPYING.txt"
       - name: Build FFmpeg for macOS 15
         env:
           MACOSX_DEPLOYMENT_TARGET: "15.0"
@@ -44,22 +61,6 @@ jobs:
           cp COPYING.GPLv2 LICENSE.md "$RUNNER_TEMP/media-notices/"
           "$RUNNER_TEMP/media/bin/ffmpeg" -version > "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
           printf '\nSource: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\n' >> "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
-      - name: Collect runtime license texts
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: |
-          notices="$RUNNER_TEMP/media-notices"
-          python_version="$(python -c 'import platform; print(platform.python_version())')"
-          python_source="https://www.python.org/ftp/python/$python_version/Python-$python_version.tar.xz"
-          curl --fail --location --retry 3 --output "$notices/CPython-LICENSE.txt" \
-            "https://raw.githubusercontent.com/python/cpython/v$python_version/LICENSE"
-          printf '%s\n' "$python_source" > "$notices/CPython-source.txt"
-          brew fetch --build-from-source glib
-          glib_prefix="$(brew --prefix glib)"
-          glib_version="$(basename "$(cd "$glib_prefix" && pwd -P)")"
-          tar -xOf "$(brew --cache --build-from-source glib)" "glib-${glib_version%%_*}/COPYING" \
-            > "$notices/GLib-COPYING.txt"
-          test -s "$notices/GLib-COPYING.txt"
       - name: Build and inspect the app
         run: |
           python packaging/macos/build.py \
@@ -89,14 +90,18 @@ jobs:
           codecs="$(stream_codecs "$mp4")"
           grep -x h264 <<< "$codecs"
           grep -x aac <<< "$codecs"
+          version="$(python -c 'from chikchik.version import VERSION; print(VERSION)')"
+          archive="ChikChik-$version-macOS-arm64.zip"
+          notices="ChikChik-$version-macOS-Third-Party-Notices.zip"
           mkdir -p artifact
-          ditto -c -k --keepParent "$app" artifact/ChikChik-macOS-Sequoia-arm64-test.zip
-          ditto -c -k --keepParent "$app/Contents/Resources/licenses" artifact/ChikChik-macOS-Third-Party-Notices.zip
+          ditto -c -k --keepParent "$app" "artifact/$archive"
+          ditto -c -k --keepParent "$app/Contents/Resources/licenses" "artifact/$notices"
           cd artifact
-          shasum -a 256 ChikChik-macOS-Sequoia-arm64-test.zip > ChikChik-macOS-Sequoia-arm64-test.zip.sha256
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 "$notices" > "$notices.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: ChikChik-macOS-Sequoia-arm64-test
+          name: ChikChik-macOS-arm64
           path: artifact/
           if-no-files-found: error
           compression-level: 0
