@@ -339,6 +339,34 @@ def drag_aspect(video_w: int, video_h: int, video_aspect: float | None) -> float
     return video_w / video_h
 
 
+def proportional_size(w: int, h: int, extra_w: int, extra_h: int, aspect: float,
+                      min_w: int, min_h: int, max_w: int, max_h: int,
+                      by_width: bool) -> tuple[int, int]:
+    """Constrain the canvas aspect while accounting for the window chrome."""
+    free_w, free_h = w, h
+    if by_width:
+        h = round(max(1, w - extra_w) / aspect) + extra_h
+    else:
+        w = round(max(1, h - extra_h) * aspect) + extra_w
+    # not past the screen: the window stops growing there (keeps the aspect)
+    if h > max_h:
+        h = max_h
+        w = round((h - extra_h) * aspect) + extra_w
+    if w > max_w:
+        w = max_w
+        h = round((w - extra_w) / aspect) + extra_h
+    # at the minimum size: stop at the smallest window that still keeps the aspect
+    if w < min_w:
+        w = min_w
+        h = round((w - extra_w) / aspect) + extra_h
+    if h < min_h:
+        h = min_h
+        w = round((h - extra_h) * aspect) + extra_w
+    if w > max_w or h > max_h:           # min and screen disagree: a plain resize
+        w, h = min(free_w, max_w), min(free_h, max_h)
+    return max(w, min_w), max(h, min_h)
+
+
 def keep_aspect(rect, edge: int, extra_w: int, extra_h: int, aspect: float,
                 min_w: int, min_h: int, max_w: int, max_h: int) -> None:
     """T44: change the dragged RECT so the video area (window minus `extra`) keeps
