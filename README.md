@@ -1,47 +1,50 @@
-# ChikChik!
+# ChikChik! ✌️
 
-**Find the moment. Trim it, crop it, export it.**
+An everyday video player with pro tools that show up when you need them. Watch a movie, review a ProRes render or play a PNG sequence frame by frame.
 
-ChikChik! is a lightweight Windows video viewer with frame-by-frame scrubbing and quick export tools. Open a short .mp4 clip, ProRes 4444XQ render, a PNG sequence, or a feature-length MKV and start working directly in the viewer.
+[Download for Windows or macOS](https://github.com/olegkulinich/chikchik/releases/latest) · Free and open source
 
-- **Pull a reference from a film.** Jump to the scene on the timeline, scrub frame by frame to find the cut, then trim and crop the clip and export it as an MP4, GIF, or PNG sequence.
-- **Turn a render sequence into a preview.** Open any PNG in the sequence, set the frame rate, and export a smaller MP4 to share.
+![Stuntcat falling towards the camera in ChikChik](media/stuntcat.png)
 
-[Download ChikChik! for Windows](https://github.com/olegkulinich/chikchik/releases/latest)
+## Find the right frame.
 
-https://github.com/user-attachments/assets/59ae083b-e37c-4e13-9830-47ca2c9894f6
+Scroll over the timeline to zoom in, then pan to explore nearby frames. The **minimap** shows which part of the video you’re looking at.
 
-## Find the frame you’re looking for
+![Zooming into the timeline and panning while the minimap tracks the visible range](media/zoom.webp)
 
-Open a feature-length MKV and jump to the scene on the timeline. Scroll over the timeline to zoom into that part of the film, then drag on the picture to scrub frame by frame.
+Click the clock to switch between timecode and frames. At 24 fps, `1:30` means 1 second and 30 frames. That’s frame `54`. Add `+187` and press Enter to jump to frame `241`.
 
-## Trim, crop, and export
+![Entering 1:30, switching to frames and adding 187 to 54](media/clock.webp)
 
-Use **I** and **O** to mark the range. Scroll over the picture to zoom in and press **C** to crop. Choose the export format, scale and frame rate, then hit Export. Use **Ctrl+C** when you just need the current frame.
+You can also type a full timecode like `00:01:12:14`, jump to `1.5` seconds or frame `120f`, or go back 12 frames with `-12`.
 
-## Keep a video reference in view 
+## Trim. Crop. Export.
 
-Use **Pin on Top** and **Hide UI** to keep a clip above other windows. Enable **Loop** to keep it playing. Drag with the right mouse button to move the window.
+Drag the trim handles to pick a range. Scroll over the picture to zoom in, press **C** and drag the crop edges around your subject. Press **E**, choose a scale and click **Export**.
 
-https://github.com/user-attachments/assets/1e89c8df-1919-44f1-b2af-e53c1379f514
+![Trimming a shot, zooming in on the fly, cropping the picture and exporting a half-size GIF](media/cut.webp)
 
-*Both demos use footage from The General (1926), directed by Buster Keaton and Clyde Bruckman. The [Wikimedia Commons copy](https://commons.wikimedia.org/wiki/File%3AThe_General_%281926%29.webm) runs 1 h 15 min 52 s.*
+Use **I** and **O** to set the start and end. Already zoomed in? Press **T** to trim to the visible timeline or **C** to crop to the visible picture.
 
-## Time input
+## Copy a frame. Keep the alpha.
 
-Timecode starts at the beginning of the clip. **Ctrl+click** the hourglass to switch between timecode and frame numbers.
+Press **⌘C** on Mac or **Ctrl+C** on Windows. Paste the frame into a design with its transparency intact. Copy Frame uses the current crop and scale, too.
 
-| Input         | Meaning                                                                                          |
-| ------------- | ------------------------------------------------------------------------------------------------ |
-| `00:01:12:14` | 1 minute, 12 seconds, and 14 frames                                                              |
-| `1:30`        | 1 second and 30 frames, which becomes `00:00:02:05` at 25 fps                                    |
-| `1.5`         | 1.5 seconds                                                                                      |
-| `120f`        | Frame 120                                                                                        |
-| `+N` / `-N`   | Move N frames forward or back. You can also append the offset to the value already in the field. |
+![The same transparent Gus render on a checkerboard and a pink background](media/alpha.png)
+
+## Keep a reference in sight.
+
+Trim a shot, turn on **Loop** and choose **Pin on Top**. Use **Hide UI** to keep just the moving picture above your work.
+
+![Stuntcat playing above the Cinema 4D viewport with ChikChik’s controls hidden](media/reference.webp)
+
+*Footage by Petrick · Stuntcat, Maneki-neko, Fly and the unofficial Gus Dapperton video.*
 
 Right-click anywhere in the viewer to find commands and open **Hotkeys**.
 
 ## Install
+
+**HDR playback** — This release targets SDR displays on Windows and macOS. On macOS, HDR video is tone-mapped to SDR. Native HDR output on Windows has not been verified.
 
 ### Windows
 
@@ -50,13 +53,13 @@ Right-click anywhere in the viewer to find commands and open **Hotkeys**.
 
 ### macOS (Apple Silicon)
 
-Starting with version 1.1.0, download the macOS ZIP from the [latest release](https://github.com/olegkulinich/chikchik/releases/latest), extract it, and move `ChikChik.app` to **Applications**. This build targets macOS 15 or later on Apple Silicon and has an ad hoc signature. It has not been notarized by Apple.
+Download the macOS ZIP from the [latest release](https://github.com/olegkulinich/chikchik/releases/latest), extract it, and move `ChikChik.app` to **Applications**. This build targets macOS 15 or later on Apple Silicon and has an ad hoc signature. It has not been notarized by Apple.
 
 If macOS blocks the first launch because it cannot verify the developer, go to **System Settings → Privacy & Security**, scroll down, and select **Open Anyway** for ChikChik. Confirm the prompt. Use the ZIP from the official release and check it against the accompanying `.sha256` file. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
 
 ### Updates
 
-ChikChik checks GitHub for updates once a day by default. You can turn off automatic checks or check manually in **Settings → Updates**.
+ChikChik checks GitHub for updates once a day by default. The update button opens the release page in your browser. You can turn off automatic checks or check manually in **Settings → Updates**.
 
 ## Build from source
 
@@ -67,3 +70,4 @@ Run `build.bat` to create the installer in `dist/`. Launch from source with `pyt
 ## License
 
 ChikChik is licensed under the [GNU General Public License v3.0](LICENSE). See [THIRD-PARTY.txt](THIRD-PARTY.txt) for bundled components and their licenses.
+

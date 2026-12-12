@@ -1472,8 +1472,7 @@ class VideoView(VideoSurface):
         super().leaveEvent(event)
 
     def can_drag_window(self, event) -> bool:
-        subtype = primary_press_subtype()
-        print(f"canvas primary press: AppKit subtype={subtype}", flush=True)
+        subtype = primary_press_subtype(event)
         return (subtype == TOUCH_SUBTYPE
                 and event.modifiers() == Qt.KeyboardModifier.NoModifier
                 and not _is_pen(event)
@@ -1495,7 +1494,7 @@ class VideoView(VideoSurface):
         option_scrub = mac_pointer and not zone and bool(modifiers & Qt.KeyboardModifier.AltModifier)
         crop_edit = self.crop_enabled and self.crop_editable
         if (mac_pointer and not (option_scrub or zone or crop_edit)
-                and primary_press_subtype() == TOUCH_SUBTYPE):
+                and primary_press_subtype(event) == TOUCH_SUBTYPE):
             return
         self._press = QPointF(pos)
         self._last_pointer_pos = self._press
@@ -1744,7 +1743,7 @@ class VideoView(VideoSurface):
                 and event.modifiers() == Qt.KeyboardModifier.NoModifier
                 and self._press is None and self._pan is None
                 and (not self._last_press_scrubbed or (
-                    sys.platform == "darwin" and primary_press_subtype() == TOUCH_SUBTYPE))
+                    sys.platform == "darwin" and primary_press_subtype(event) == TOUCH_SUBTYPE))
                 and self._zone_at(pos) is None and self.video_rect().contains(pos)):
             event.accept()
             self.fullscreen_requested.emit()

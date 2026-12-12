@@ -1,5 +1,6 @@
 """Relative primary-button drag for the foreground macOS window."""
 import ctypes as ct
+from collections import deque
 
 from PySide6.QtCore import QAbstractNativeEventFilter, Qt
 from PySide6.QtWidgets import QApplication
@@ -24,10 +25,19 @@ _LEFT_DOWN = 1
 _LEFT_UP = 2
 _LEFT_DRAGGED = 6
 TOUCH_SUBTYPE = 3  # NSEventSubtypeTouch
+_timestamp = _selector(b"timestamp")
+# Qt can deliver a press after NSApp.currentEvent has advanced. Match the
+# original down by uptime, never by the device of the previous gesture.
+_recent_presses = deque(maxlen=8)
 
 
-def primary_press_subtype() -> int | None:
-    """Read the AppKit event currently being dispatched to this application."""
+def primary_press_subtype(press) -> int | None:
+    if press is not None:
+        stamp = press.timestamp()
+        for when, subtype in reversed(_recent_presses):
+            if abs(when - stamp) <= 1:
+                return subtype
+    # Fallback for events delivered without a native filter callback.
     app = _message(_application_class, _shared_application)
     event = _message(app, _current_event)
     if event and _get_word(event, _event_type) == _LEFT_DOWN:
@@ -68,9 +78,14 @@ class RelativeDrag(QAbstractNativeEventFilter):
         return True
 
     def nativeEventFilter(self, event_type, message):
-        if self.owner is not None and event_type == b"mac_generic_NSEvent":
+        if event_type == b"mac_generic_NSEvent":
             event = int(message)
             kind = _get_word(event, _event_type)
+            if kind == _LEFT_DOWN:
+                when = int(_get_float(event, _timestamp) * 1000)
+                _recent_presses.append((when, _get_short(event, _subtype)))
+            if self.owner is None:
+                return False, 0
             if kind == _LEFT_DRAGGED:
                 self._on_motion(_get_float(event, _delta_x))
             elif kind == _LEFT_UP:
