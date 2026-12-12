@@ -172,6 +172,27 @@ class FullscreenObserver:
         if window and _get_level(window, _selector(b"level")) != level:
             _set_level(window, _selector(b"setLevel:"), level)
 
+    def sync_popover(self, panel, minimized=False, active=True):
+        # AppKit child windows move with their parent. These panels must
+        # keep their screen coordinates and follow only the player's level.
+        view = panel.effectiveWinId()
+        window = _message(int(view), _selector(b"window")) if view else None
+        owner = self._window()
+        if not window or not owner or window == owner:
+            return
+        if minimized:
+            _set_pointer(window, _selector(b"orderOut:"), None)
+            return
+        # A same-level window can cover the panel for a frame on mouse down.
+        # Keep the panel one level higher while active or pinned, and return
+        # unpinned panels to normal when another application takes focus.
+        owner_level = _get_level(owner, _selector(b"level"))
+        level = owner_level + int(active or owner_level >= _FLOATING_WINDOW_LEVEL)
+        if _get_level(window, _selector(b"level")) != level:
+            _set_level(window, _selector(b"setLevel:"), level)
+        if active and not _get_bool(window, _selector(b"isVisible")):
+            _set_pointer(window, _selector(b"orderFront:"), None)
+
     def in_live_resize(self):
         view = self._view_id()
         return bool(view and _get_bool(view, _selector(b"inLiveResize")))

@@ -1752,6 +1752,10 @@ class Popover(QFrame):
         self.move(x, y)
         self.show()
         self.activateWindow()
+        if sys.platform == "darwin":
+            mac = getattr(widget.window(), "_mac_fullscreen_observer", None)
+            if mac is not None:
+                mac.sync_popover(self)
 
 
 # ---------------------------------------------------------------- toast

@@ -1226,7 +1226,7 @@ class MainWindow(QMainWindow):
         self._ui_ready = False
         self._fullscreen = False
         self._mac_fullscreen_observer = None
-        self._mac_timeline_scroll = None
+        self._mac_scroll_target = None
         self._mac_fs_pending = None
         self._hover_trace_until = 0.0
         self._hover_trace_last = None
@@ -1250,7 +1250,7 @@ class MainWindow(QMainWindow):
         self._window_drag_button: Qt.MouseButton | None = None
         self._window_drag_press = QPoint()
         self._window_dragging = False
-        self._mac_title_drag_handoff = False
+        self._mac_fullscreen_drag = False
         self._drag_offset: QPoint | None = None
 
         self._build_ui()
@@ -1949,7 +1949,7 @@ class MainWindow(QMainWindow):
             return True
         if kind == QEvent.Type.UngrabMouse and obj is self \
                 and self._window_drag_button == Qt.MouseButton.LeftButton \
-                and not (self._mac_title_drag_handoff and self._mac_drag_button_down()):
+                and not (self._mac_fullscreen_drag and self._mac_drag_button_down()):
             self._finish_window_drag()
         if in_window and kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
                                   QEvent.Type.MouseButtonRelease) \
@@ -2843,12 +2843,8 @@ class MainWindow(QMainWindow):
         if self._minimize_after_fullscreen and self._mac_fs_pending is None:
             self._minimize_after_fullscreen = False
             self._minimize_window()
-        if self._window_dragging and self._mac_fullscreen_observer is not None:
-            if not self._mac_drag_button_down():
-                self._finish_window_drag()
-            elif self._mac_title_drag_handoff:
-                # The fullscreen title widget may stop receiving Qt drag events.
-                self._move_dragged_window(QCursor.pos())
+        if self._window_drag_button is not None and self._mac_fullscreen_observer is not None:
+            self._poll_mac_window_drag()
         if not (fs_trace.DIRECT and self._mac_fs_pending is not None):
             self._update_overlay()
         if (USE_IOSURFACE and self._mac_fullscreen_observer is not None
@@ -3933,7 +3929,11 @@ class MainWindow(QMainWindow):
         validator.setLocale(locale)
         width.setValidator(validator)
         width.setMaxLength(10)
-        width.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        width.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if sys.platform == "darwin":
+            # Match the adjacent QLabel baseline. At 1x Cocoa rounds the
+            # line edit's vertical center down by one pixel for an even box.
+            width.setFixedHeight(field.height() - int(self.devicePixelRatioF() < 1.5))
         height = dim_label("")
         height.setStyleSheet("color: #949494;")
         height.setCursor(Qt.CursorShape.SizeHorCursor)
@@ -4409,34 +4409,22 @@ class MainWindow(QMainWindow):
                 return False
             self._window_drag_button = pressed
             self._window_drag_press = pos
+            # Qt can lose the first drag events after using the fullscreen
+            # timeline. Track the physical secondary press before the threshold.
+            self._mac_fullscreen_drag = (self._mac_fullscreen_observer is not None
+                                         and self._fullscreen and pressed == right)
             return True
         if button is None:
             return False
         if kind == QEvent.Type.MouseMove:
             native_down = (self._mac_fullscreen_observer is None or self._mac_drag_button_down())
-            if not native_down or not (event.buttons() & button or self._mac_title_drag_handoff):
+            if not native_down or not (event.buttons() & button or self._mac_fullscreen_drag):
                 self._finish_window_drag()
                 return False
-            pos = event.globalPosition().toPoint()
-            if not self._window_dragging:
-                if (pos - self._window_drag_press).manhattanLength() < self.WINDOW_DRAG_THRESHOLD:
-                    return True
-                if self._mac_fs_pending is not None:
-                    return True
-                self._mac_title_drag_handoff = (self._mac_fullscreen_observer is not None
-                                               and self._fullscreen and button == left)
-                self._window_dragging = True
-                self._start_window_drag(self._window_drag_press)
-                # Restoring AppKit chrome can dispatch a release or cancel synchronously.
-                if self._window_drag_button != button:
-                    return True
-                if button == left:
-                    # Restoring the window hides the strip that received the press.
-                    self.grabMouse()
-            self._move_dragged_window(pos)
+            self._continue_window_drag(event.globalPosition().toPoint())
             return True
         if kind == QEvent.Type.MouseButtonRelease and event.button() == button:
-            if self._mac_title_drag_handoff and self._mac_drag_button_down():
+            if self._mac_fullscreen_drag and self._mac_drag_button_down():
                 return True
             press, dragging = self._window_drag_press, self._window_dragging
             self._finish_window_drag()
@@ -4446,6 +4434,35 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def _poll_mac_window_drag(self) -> None:
+        if not (self._window_dragging or self._mac_fullscreen_drag):
+            return
+        if not self._mac_drag_button_down():
+            # A plain click still needs its Qt release to open the context menu.
+            self._mac_fullscreen_drag = False
+            if self._window_dragging:
+                self._finish_window_drag()
+        elif self._mac_fullscreen_drag:
+            self._continue_window_drag(QCursor.pos())
+
+    def _continue_window_drag(self, pos: QPoint) -> None:
+        button = self._window_drag_button
+        if not self._window_dragging:
+            if (pos - self._window_drag_press).manhattanLength() < self.WINDOW_DRAG_THRESHOLD:
+                return
+            if self._mac_fs_pending is not None:
+                return
+            self._mac_fullscreen_drag = self._mac_fullscreen_observer is not None and self._fullscreen
+            self._window_dragging = True
+            self._start_window_drag(self._window_drag_press)
+            # Restoring AppKit chrome can dispatch a release or cancel synchronously.
+            if self._window_drag_button != button:
+                return
+            if button == Qt.MouseButton.LeftButton:
+                # Restoring the window hides the strip that received the press.
+                self.grabMouse()
+        self._move_dragged_window(pos)
+
     def _mac_drag_button_down(self) -> bool:
         return self._mac_fullscreen_observer.drag_button_down(
             self._window_drag_button == Qt.MouseButton.RightButton)
@@ -4454,7 +4471,7 @@ class MainWindow(QMainWindow):
         left = self._window_drag_button == Qt.MouseButton.LeftButton
         self._window_drag_button = None
         self._window_dragging = False
-        self._mac_title_drag_handoff = False
+        self._mac_fullscreen_drag = False
         self._drag_offset = None
         if left:
             self._press_origin = ""
@@ -4498,7 +4515,7 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_ui_ready", False):
             return
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
-            if sys.platform == "darwin" and self._pinned():
+            if sys.platform == "darwin" and (self._pinned() or self._popover_open()):
                 self._apply_pin()
             else:
                 self._raise_pinned_window()
@@ -5112,10 +5129,20 @@ class MainWindow(QMainWindow):
         self.toast.show_message("Pinned on Top" if self._pinned() else "Unpinned",
                                 action=False, ms=1200)
 
+    def _sync_mac_popovers(self) -> None:
+        mac = self._mac_fullscreen_observer
+        if mac is None or not self.isVisible():
+            return
+        for panel in (self._settings_popover, self._hotkeys_popover):
+            if panel is not None and panel.isVisible():
+                mac.sync_popover(panel, self.isMinimized(),
+                                 QApplication.applicationState() == Qt.ApplicationState.ApplicationActive)
+
     def _apply_pin(self) -> None:
         if self._mac_fullscreen_observer is not None:
             if self.isVisible():
                 self._mac_fullscreen_observer.set_pinned(self._pinned())
+                self._sync_mac_popovers()
             return
         if not win_frame.ENABLED or not self.isVisible():
             return
@@ -5148,9 +5175,9 @@ class MainWindow(QMainWindow):
             if mac.is_key_window() and not self.isActiveWindow():
                 self.activateWindow()
         if USE_IOSURFACE:
-            self._mac_timeline_scroll = None
+            self._mac_scroll_target = None
             self.timeline.stop_trackpad_pan()
-            self.video.install_scroll_monitor(self._mac_timeline_wheel)
+            self.video.stop_trackpad_pan()
         self._sync_mac_button_hover()
 
     def _sync_mac_timeline_hover(self) -> None:
@@ -5158,39 +5185,56 @@ class MainWindow(QMainWindow):
                    and self.childAt(self.mapFromGlobal(QCursor.pos())) is self.timeline)
         self.timeline.sync_ruler_hover(hovered)
 
-    def _mac_timeline_wheel(self, pixel_x, pixel_y, wheel_x, wheel_y, phase, inverted) -> bool:
-        # The AppKit window style switch can leave Qt routing scroll to the old
-        # view. Arbitrate native scroll first, while leaving canvas events to Qt.
+    def _mac_scroll_wheel(self, pixel_x, pixel_y, wheel_x, wheel_y, phase, inverted) -> bool:
+        # Keep a gesture on its starting surface across AppKit style changes
+        # and the handoff to momentum. A handled event must not reach Qt twice.
         mac = self._mac_fullscreen_observer
-        if (mac is None or self.timeline.duration <= 0 or not self._controls_window_active()
+        if (mac is None or not self._controls_window_active()
                 or self._mac_fs_pending is not None or QApplication.activePopupWidget() is not None
                 or QWidget.mouseGrabber() is not None or mac.mouse_buttons_down()):
-            self._mac_timeline_scroll = None
+            self._mac_scroll_target = None
             return False
         scroll = (Qt.ScrollPhase.NoScrollPhase, Qt.ScrollPhase.ScrollBegin,
                   Qt.ScrollPhase.ScrollUpdate, Qt.ScrollPhase.ScrollEnd,
                   Qt.ScrollPhase.ScrollMomentum)[phase]
         global_pos = QCursor.pos()
-        over_timeline = self.childAt(self.mapFromGlobal(global_pos)) is self.timeline
+        hit = self.childAt(self.mapFromGlobal(global_pos))
         if scroll == Qt.ScrollPhase.NoScrollPhase:
-            self._mac_timeline_scroll = None
-            if not over_timeline:
-                return False
+            self._mac_scroll_target = None
+            target = self.timeline if hit is self.timeline else None
         else:
-            if scroll == Qt.ScrollPhase.ScrollBegin or self._mac_timeline_scroll is None:
-                self._mac_timeline_scroll = over_timeline
-            if not self._mac_timeline_scroll:
+            if scroll == Qt.ScrollPhase.ScrollBegin or self._mac_scroll_target is None:
+                if hit is self.timeline:
+                    self._mac_scroll_target = "timeline"
+                elif hit is self.video and self.video.has_video and not self.video.is_fit():
+                    self._mac_scroll_target = "canvas"
+                else:
+                    self._mac_scroll_target = "qt"
+            if self._mac_scroll_target == "canvas":
+                # Never turn a pan's tail into a scrub if Fit was restored.
+                if not self.video.has_video or self.video.is_fit():
+                    self.video.stop_trackpad_pan()
+                    return True
+                target = self.video
+            elif self._mac_scroll_target == "timeline":
+                target = self.timeline
+            else:
                 return False
-        if not self.timeline.isVisible():
+        if target is None or not target.isVisible():
             return False
-        wheel = QWheelEvent(QPointF(self.timeline.mapFromGlobal(global_pos)), QPointF(global_pos),
+        if target is self.timeline and self.timeline.duration <= 0:
+            return False
+        wheel = QWheelEvent(QPointF(target.mapFromGlobal(global_pos)), QPointF(global_pos),
                             QPoint(round(pixel_x), round(pixel_y)),
                             QPoint(round(wheel_x * 120), round(wheel_y * 120)),
                             Qt.MouseButton.NoButton, QApplication.queryKeyboardModifiers(),
                             scroll, inverted)
         if scroll in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.NoScrollPhase):
-            self.video.stop_trackpad_pan()
-        self.timeline.wheelEvent(wheel)
+            if target is self.video:
+                self.timeline.stop_trackpad_pan()
+            else:
+                self.video.stop_trackpad_pan()
+        target.wheelEvent(wheel)
         return True
 
     def _controls_window_active(self) -> bool:
@@ -5234,7 +5278,9 @@ class MainWindow(QMainWindow):
                 self.effectiveWinId, self._mac_will_change_fullscreen,
                 self.toggle_fullscreen if self._v2_layout else None,
                 borderless=USE_IOSURFACE)
+            QApplication.instance().applicationStateChanged.connect(self._sync_mac_popovers)
             if USE_IOSURFACE:
+                self.video.install_scroll_monitor(self._mac_scroll_wheel)
                 self.video.install_proportional_resize(
                     self.effectiveWinId(), self._mac_proportional_size, self._end_proportional_resize,
                     self._window_title.align_caption_after_native_resize if self._v2_layout else None)
