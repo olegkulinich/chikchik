@@ -1,4 +1,4 @@
-"""Opt-in macOS E6.1 review entry point. Run via run.zsh."""
+"""Opt-in macOS E7 review entry point. Run via run.zsh."""
 import ctypes as ct
 import os
 from pathlib import Path
@@ -12,6 +12,16 @@ settings.setValue("export/update_auto", "0")
 settings.setValue("export/muted", "1")
 config.QSettings = lambda *_: settings
 
+
+
+import ctypes.util
+work = Path(os.environ["E6_WORK"])
+find_library = ctypes.util.find_library
+try:
+    ctypes.util.find_library = lambda name: str(work / "libmpv.2.dylib") if name == "mpv" else find_library(name)
+    import mpv
+finally:
+    ctypes.util.find_library = find_library
 
 class E53View(main_window.VideoView):
     native_video=None
@@ -218,5 +228,185 @@ class LoopWindow(main_window.MainWindow):
         if self.info is not None:self.video.clip_length=self.info.duration
         super()._update_loop()
 main_window.MainWindow=LoopWindow
+def set_position(self, position):
+    if self._drag is not None or position == self.position:
+        return
+    old, self.position = self.position, position
+    if self.duration <= 0 or round(self._x(old)) != round(self._x(position)):
+        self.update()
+        return
+    scale = self._track_span() / self.duration
+    left = self._track_left()
+    if round(left + old * scale) != round(left + position * scale):
+        self.update()
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QApplication, QWidget
+
+class HoverWindow(main_window.MainWindow):
+    _poll_hover = False
+    _last_hover = None
+    _refresh_after = 0.
+    def _poll_inner(self):
+        self._poll_hover = True
+        try:
+            super()._poll_inner()
+        finally:
+            self._poll_hover = False
+
+    def _sync_mac_button_hover(self):
+        if self._poll_hover:
+            pos = QCursor.pos()
+            key = (pos, self._controls_window_active(), QApplication.activePopupWidget(),
+                   self._central.childAt(self._central.mapFromGlobal(pos)), self._ui_mode,
+                   self._fullscreen, self.isMinimized())
+            now = time.monotonic()
+            if (key == self._last_hover and now < self._refresh_after
+                    and QWidget.mouseGrabber() is None and not QApplication.mouseButtons()
+                    and self._window_drag_button is None and self._mac_fs_pending is None):
+                return
+            self._last_hover = key
+            self._refresh_after = now + .15
+        else:
+            self._last_hover = None
+        super()._sync_mac_button_hover()
+from PySide6.QtCore import QEvent
+
+class Window63(HoverWindow):
+    _suspended_poll = False
+
+    def __init__(self,*a,**kw):
+        super().__init__(*a,**kw)
+        field=self.time_field
+        original=field.setText
+        def changed_text(text):
+            if field._value!=text or field.edit.text()!=text:
+                original(text)
+        field.setText=changed_text
+
+    def changeEvent(self,event):
+        super().changeEvent(event)
+        if event.type()!=QEvent.Type.WindowStateChange or not getattr(self,'_ui_ready',False):
+            return
+        if not self.isMinimized() and self._suspended_poll:
+            self._suspended_poll=False
+            self.poll.start()
+            self._last_hover=None
+            QTimer.singleShot(0,self,self._poll_inner)
+
+    def _poll_inner(self):
+        super()._poll_inner()
+        # Finish any in-flight pointer/release or fullscreen handling first.
+        if (self.isMinimized() and self.poll.isActive() and self._mac_fs_pending is None
+            and self._window_drag_button is None and not self._fullscreen
+            and self._fullscreen_scrub_field is None and self.video._press is None
+            and self.video._pan is None and not self._video_scrub
+            and not self.timeline.is_dragging() and not self.time_field.is_busy()
+            and not QApplication.mouseButtons() and QWidget.mouseGrabber() is None):
+            self._suspended_poll=True
+            self.poll.stop()
+main_window.MainWindow=Window63
+main_window.Timeline.set_position=set_position
+
+gain=ct.CDLL(str(work/'e7.dylib'))
+gain.e7_close_gain.argtypes=[ct.c_int]
+gain.e7_close_gain.restype=None
+
+class AudioView(E53View):
+    waking=None
+    skip_unpause=False
+    def __init__(self,*args,**kw):
+        super().__init__(*args,**kw)
+        self.swap_timer=QTimer(self,singleShot=True,interval=18)
+        self.swap_timer.timeout.connect(self.finish_swap)
+        self.wake_timer=QTimer(self,interval=3)
+        self.wake_timer.timeout.connect(self.check_wake)
+
+    def fade_for_replacement(self,load,*,outgoing_audio):
+        self.swap_timer.stop()
+        self.next_load=load
+        if outgoing_audio and self._volume and not self._muted and self.playing:
+            gain.e7_close_gain(1)
+            self.swap_timer.start()
+        else:self.finish_swap()
+
+    def finish_swap(self):
+        load,self.next_load=self.next_load,None
+        try:load()
+        finally:gain.e7_close_gain(0)
+
+    def load(self,*args,**kw):
+        # Preserve pause on the outgoing file until the loadfile command.
+        self.skip_unpause=bool(self.has_video and not self.playing and kw.get('autoplay'))
+        try:super().load(*args,**kw)
+        finally:self.skip_unpause=False
+
+    def _set(self,name,value):
+        if self.skip_unpause and name=='pause' and not value:
+            self.skip_unpause=False
+            return
+        super()._set(name,value)
+
+    def stop_native(self):
+        self.cancel_wake()
+        super().stop_native()
+
+    def cancel_wake(self):
+        self.waking=None
+        self.wake_timer.stop()
+
+    @property
+    def time_pos(self):
+        if self.waking is not None:return self.waking
+        return super().time_pos
+
+    def sync_audio(self):
+        if self.waking is None:super().sync_audio()
+
+    def seek_busy(self):
+        return self.waking is not None or super().seek_busy()
+
+    def seek(self,*a,**kw):
+        self.cancel_wake()
+        super().seek(*a,**kw)
+
+    def _set_pause(self,paused):
+        if self.waking is not None:
+            if not paused:return
+            self.cancel_wake()
+        if self.native_video and not paused and self._silence_off and self.held is not None:
+            self._resume_after=False
+            self.waking=self.held
+            self._wake_audio()
+            self._queue_seek((self.held,True))
+            self.started=time.monotonic()
+            self.wake_timer.start()
+            return
+        super()._set_pause(paused)
+
+    def toggle_pause(self):
+        if self.waking is not None:self.pause()
+        else:super().toggle_pause()
+
+    def check_wake(self):
+        t=self.waking
+        if t is None:return
+        # ao-reload also posts playback-restart. Require the target position
+        # as well as a drained seek queue before releasing the picture.
+        pos=self._state.get('time-pos')
+        if not super().seek_busy() and self._landed==(t,True) and pos is not None and abs(pos-t)<self.fd*.5:
+            self.cancel_wake()
+            super()._set_pause(False)
+        elif time.monotonic()-self.started>1.5:
+            self.cancel_wake()
+            self._state['pause']=False
+            self.restore()
+
+class AudioWindow(main_window.MainWindow):
+    def _apply_open_info(self,path,info,*a,**kw):
+        self.video.control_run=(info.codec not in ('h264','hevc') or len(info.audio)!=1
+            or info.pix_fmt not in ('yuv420p','yuv420p10le'))
+        return super()._apply_open_info(path,info,*a,**kw)
+main_window.MainWindow=AudioWindow
+main_window.VideoView=AudioView
 
 raise SystemExit(app.main())
