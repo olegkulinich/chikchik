@@ -1,40 +1,29 @@
-# macOS playback energy experiment · E6.1
+# macOS energy and audio prototype · E7
 
-Review snapshot against the corrected macOS 1.1.0 source (52fc828). No changes to the normal entry point, packaging, or Windows. Keep this draft separate from integration.
+Review only. Stacked on #59 (E6.1, 49861f1). No production entry point, Windows, or packaging changes. The directory retains its E6 name to make the diff readable.
 
-## Reading the prototype
+## Review map
 
-1. Start in [player.py](player.py). E53View.load tries native video with mpv handling audio. Follow sync_audio, restore and stop_native for drift, fallback and teardown. LoopWindow pins the displayed picture at the end of keyframe scrubbing. Compare with [VideoView](../../chikchik/video_view.py) and [MainWindow](../../chikchik/main_window.py).
-2. [native.mm](native.mm) contains the FFmpeg demux and VideoToolbox decode worker, sample buffer display layer, synchronizer, loop buffering and displayed-frame tracking. The E53 names are intentional. E6 profiled the E5.3 playback path. E6.1 adds the exact audio seek in _set_pause after the final audio output reload, before Play.
-3. [run.zsh](run.zsh) assembles the renderer in a temporary directory using [mac_iosurface.mm](../../chikchik/mac_iosurface.mm) plus the child resize line and native.mm. The Python overrides, temporary settings and source launcher are for review only. Production integration needs explicit ownership, failure handling and dependency packaging.
+- [player.py](player.py) uses E53View and LoopWindow from #59, with E6.2–6.3 UI polling, hover, timeline and exact timecode changes. AudioWindow filters known unsupported formats before native open. AudioView adds a wake gate, paused replacement handling and an 18 ms timer for live swaps. Trace through the inherited VideoView and MainWindow methods in chikchik/.
+- [native.mm](native.mm) is unchanged. Include it in the review, especially e53_info(22), publication, loop memory, timestamp handling and teardown.
+- [gain.c](gain.c) wraps AudioOutputUnitStart in a private copy of libmpv. The post-render callback processes interleaved Float32 output. It uses a 4 ms attack and replacement fade, and decays the last sample into digital silence over 2 ms. This is experimental and assumes one player.
+- [run.zsh](run.zsh) assembles the renderer and audio wrapper in a temporary directory. It patches and ad-hoc signs only a disposable copy of Homebrew libmpv. Requires Apple Silicon, Xcode command line tools, Homebrew mpv and FFmpeg under /opt/homebrew, and the project Python environment. The local libmpv must link AudioUnit directly.
 
-## Optional local check
+From the repository root run `zsh tools/energy_e6/run.zsh --check` to compile, load and import without opening a window. Pass a clip path instead of --check for interactive playback. Starts muted. This source adaptation omits the diagnostic recorder, benchmark driver and local paths. Measurements used separately packaged builds.
 
-Use an Apple Silicon Mac with a recent macOS SDK, Xcode command line tools, Homebrew mpv and FFmpeg under /opt/homebrew, and an active Python environment with the repository requirements. Run from the repository root.
+## Battery results · M4 Pro · 14 Dec 2026
 
-```sh
-zsh tools/energy_e6/run.zsh --check
-zsh tools/energy_e6/run.zsh /absolute/path/to/clip.mkv
-```
+Whole-system watts on battery, audio decoding active at zero output. One pass per player per row, starting at 02:00. Interpolated battery accumulator deltas over matching intervals. No reported frame losses during those intervals. Fullscreen VLC losses verified from raw stats because the parser missed its labels.
 
-The check compiles and loads the dylib, resolves the six entry points and imports the Python overrides without opening a window. The player starts muted with temporary settings. The source runner uses local Homebrew libraries. Measurements below used isolated packaged diagnostic builds, so this launcher is not a reproduction of the battery harness.
+| Workload and order | 1.1.0 | E7 | VLC | CPU 1.1.0 → E7 (% of one core) |
+|---|---:|---:|---:|---:|
+| H.264 1080p MKV, 960 × 540 pt at 2×, E7 → release → VLC, 85–310 s of 350 s | 7.72 | 6.63 | 7.38 | 47.1 → 26.0 |
+| HEVC 4K MKV, fullscreen, VLC → release → E7, 175–425 s of 480 s | 5.92 | 4.11 | 4.15 | 22.9 → 9.8 |
 
-## Measurements and limits
+H.264 release used software decode, E7 used VideoToolbox. Both HEVC paths used VideoToolbox. The previous windowed VLC run measured 5.78 W. Reverse the order within each workload before claiming a lead over VLC. These data do not isolate the audio changes.
 
-M4 Pro, whole-system battery power, audio active and muted, one run per player in each comparison. Compare within rows only. No additional video drops during the measured intervals.
+## Audio and remaining issues
 
-| Workload | Ordinary mpv path | Prototype | VLC |
-|---|---:|---:|---:|
-| Windowed 1080p H.264 MKV, 960 × 540 pt at 2× | 7.43 W | E6 6.41 W | 5.78 W |
-| Fullscreen 4K HEVC MKV, reverse order | 7.00 W | E5.3 4.71 W | 4.90 W |
-
-The ordinary H.264 path used software decoding. Native playback used VideoToolbox. Compare the costs of decode and presentation separately before attributing the 1.01 W difference. The 4K result is close to VLC within the limits of this test.
-
-Short E6 CPU probes (% of one core) measured 22.96 playing, 22.35 inactive, 6.83 minimized playing, 2.33 minimized paused, 3.52 paused and 2.22 empty. Stopping the 30 ms UI timer diagnostically reduced paused to 0.41 and empty to 0.08. This also disables UI duties. It is not a safe default. The accelerated silence timeout released CoreAudio but the two reloads moved the audio clock ahead by about 0.44 s. E6.1 reduced the largest observed frame step on resume from 8–9 to 1 in two accelerated trials. Power was not remeasured on E6.1.
-
-## Review questions
-
-- What still wakes when idle, paused or minimized? Which work can wait for an event while preserving hover, frame stepping, scrubbing, loop boundaries and background audio?
-- Which controlled comparison could explain the 0.63 W windowed gap to VLC? Separate decoder choice, display queue, UI refresh and audio. Specify one change at a time, a measurable outcome and rejection criteria.
-- Check lifetime and thread safety on rapid replacement, fallback, seek, loop wrap, timeout and shutdown. Review the loop memory budget, timestamps, unsupported streams and the handoff back to mpv.
-- Identify regressions separately from power ideas. Audio discontinuities on replacement and pause also occur on the ordinary release path. Audio smoothing is a separate follow-up.
+- Forced early sync in E6.3 forwarded 1.003 s after a held 0.800 s position. No multi-frame jump observed in that baseline. E7 passed 24 accelerated wake cycles with a maximum forward step of one frame. The normal ten-minute idle timeout was not tested in real time.
+- Two PCM tones, 331 and 463 Hz. Maximum peak-normalized absolute second difference around pause fell from 1.0 to 0.045. A duplicate 128 ms segment on paused replacement disappeared in both repeats. Also exercised H.264/AAC ↔ ProRes/PCM, loop wrap and canceled wake. Callback metrics do not prove acoustic quality. The user heard one possible glitch in roughly 20 switches.
+- Existing visual regression also in 1.1.0. The outgoing picture briefly shrinks before the new picture appears. Inspect frame_size/reset_zoom and layer geometry before the first incoming frame. No transition fix included.
