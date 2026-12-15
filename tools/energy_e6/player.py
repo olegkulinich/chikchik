@@ -1,10 +1,10 @@
-"""Opt-in macOS E7 review entry point. Run via run.zsh."""
+"""Opt-in macOS E8.1c review entry point. Run via run.zsh."""
 import ctypes as ct
 import os
 from pathlib import Path
 import time
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QSettings, QTimer, Qt
 from chikchik import app, config, main_window
 
 settings = QSettings(str(Path(os.environ["E6_WORK"]) / "review.ini"), QSettings.IniFormat)
@@ -201,7 +201,7 @@ main_window.VideoView=E53View
 class LoopWindow(main_window.MainWindow):
     def _pin_picture(self):
         v=self.video
-        index=v.info5(22)
+        v.cancel_preview();index=v.info5(22)
         if index<0:return None
         v.held=index*v.fd
         self.timeline.show_position(v.held)
@@ -306,58 +306,200 @@ class Window63(HoverWindow):
             self.poll.stop()
 main_window.MainWindow=Window63
 main_window.Timeline.set_position=set_position
-
 gain=ct.CDLL(str(work/'e7.dylib'))
-gain.e7_close_gain.argtypes=[ct.c_int]
-gain.e7_close_gain.restype=None
+if not gain.e71_available():
+    raise RuntimeError("AudioUnit wrapper unavailable")
+if gain:
+    for name in ('e71_gate','e71_pause'):
+        fn=getattr(gain,name)
+        fn.argtypes=[ct.c_int]
+        fn.restype=None
 
 class AudioView(E53View):
     waking=None
     skip_unpause=False
+    gated=False
+    pending_play=False
+    last_end=None
     def __init__(self,*args,**kw):
         super().__init__(*args,**kw)
-        self.swap_timer=QTimer(self,singleShot=True,interval=18)
-        self.swap_timer.timeout.connect(self.finish_swap)
+        self.swap_timer=QTimer(self,interval=1,timerType=Qt.TimerType.PreciseTimer)
+        self.swap_timer.timeout.connect(self.check_fade)
         self.wake_timer=QTimer(self,interval=3)
         self.wake_timer.timeout.connect(self.check_wake)
+        self._audio_timeout.timeout.disconnect()
+        self._audio_timeout.timeout.connect(self.expire_swap)
 
     def fade_for_replacement(self,load,*,outgoing_audio):
+        # No outgoing track means there is no AudioUnit to acknowledge a fade.
+        # Keep mpv at the requested volume. The incoming unit handles its own
+        # sample ramp even if the old unit has already been disposed.
+        use_pcm=gain and (gain.e71_active() or not outgoing_audio)
+        if not self.gated and (self._audio_swap is not None or not use_pcm):
+            return super().fade_for_replacement(load,outgoing_audio=outgoing_audio)
         self.swap_timer.stop()
-        self.next_load=load
-        if outgoing_audio and self._volume and not self._muted and self.playing:
-            gain.e7_close_gain(1)
+        self._audio_timeout.stop()
+        self._audio_fade.stop()
+        if self._audio_gain!=1:self._set_audio_gain(1.)
+        self._audio_swap=object()
+        self._audio_entry=None
+        self._audio_load=load
+        self.pending_play=False
+        self.gated=True
+        gain.e71_gate(1)
+        self.deadline=time.monotonic()+.035
+        if outgoing_audio and self._volume and not self._muted and self.playing and not gain.e71_closed():
             self.swap_timer.start()
-        else:self.finish_swap()
+        else:self.check_fade(force=True)
 
-    def finish_swap(self):
-        load,self.next_load=self.next_load,None
-        try:load()
-        finally:gain.e7_close_gain(0)
+    def check_fade(self,force=False):
+        if not self.gated or self._audio_load is None:return
+        if not force and not gain.e71_closed() and time.monotonic()<self.deadline:return
+        self.swap_timer.stop()
+        load,self._audio_load=self._audio_load,None
+        token=self._audio_swap
+        self._audio_timeout.start()
+        try:
+            if not load():self._finish_audio_swap(token)
+        except Exception:
+            self._finish_audio_swap(token)
+            raise
+
+    def _loadfile(self,url,options,aid=E53View._KEEP,sid=E53View._KEEP,*,replacement=None):
+        if not self.gated:
+            return super()._loadfile(url,options,aid,sid,replacement=replacement)
+        token=self._audio_swap
+        def tracked(error,data):
+            if token is not self._audio_swap:return
+            entry=data.get('playlist_entry_id') if isinstance(data,dict) else None
+            if error:
+                self._audio_file_ready.emit(token)
+                return
+            if entry is None:
+                # Older mpv replies. Ask for the selected playlist item in command order.
+                def selected(err,text):
+                    if err or token is not self._audio_swap or not isinstance(text,str):return
+                    number,_,path=text.partition('|')
+                    if number.isdecimal() and path==url:bind(int(number))
+                try:self.player.command_async('expand-text','${playlist/0/id}|${playlist/0/filename}',callback=selected)
+                except Exception:pass
+                return
+            bind(entry)
+        def bind(entry):
+            if token is not self._audio_swap or entry is None:return
+            self._audio_entry=(entry,token)
+            if entry in (self._last_audio_restart,self.last_end):
+                self._audio_file_ready.emit(token)
+        def reply(err,data):
+            if token is not self._audio_swap:return
+            if not err:return tracked(err,data)
+            try:
+                self.player.command_async('loadfile',url,'replace',callback=tracked)
+                if aid is not self._KEEP:self.set_audio(aid)
+                if sid is not self._KEEP:self.set_subtitle(sid)
+            except Exception:tracked(True,None)
+        try:self.player.command_async('loadfile',url=url,flags='replace',options=options,callback=reply)
+        except Exception:reply(True,None)
+
+    def _on_event(self,event):
+        if event.event_id.value==self._mpv.MpvEventID.END_FILE:
+            self.last_end=event.data.playlist_entry_id
+        box=self.wake_events
+        if box is not None and self._playing_entry==self.wake_entry:
+            ids=self._mpv.MpvEventID
+            if event.event_id.value in (ids.SEEK,ids.PLAYBACK_RESTART,ids.AUDIO_RECONFIG):
+                box.append(event.event_id.value)
+        super()._on_event(event)
+
+    def expire_swap(self):
+        if self.gated:
+            self._command('stop')
+            self.pending_play=False
+        self._finish_audio_swap(self._audio_swap)
+
+    def _finish_audio_swap(self,swap):
+        if swap is None or swap is not self._audio_swap:return
+        if not self.gated:return super()._finish_audio_swap(swap)
+        entry=self._audio_entry
+        resume=self.pending_play and entry and entry[0]==self._playing_entry and entry[0]!=self.last_end
+        self._audio_timeout.stop()
+        self.swap_timer.stop()
+        self._audio_swap=self._audio_entry=self._audio_load=None
+        self.gated=self.pending_play=False
+        gain.e71_gate(0)
+        if resume:
+            self._state['pause']=False
+            self._set('pause',False)
+
+    def preload(self,*args,**kw):
+        if not self.has_video and not self.gated:
+            return super().preload(*args,**kw)
 
     def load(self,*args,**kw):
-        # Preserve pause on the outgoing file until the loadfile command.
+        if self.gated and self._preloaded is not None:
+            self.cancel_preload()
         self.skip_unpause=bool(self.has_video and not self.playing and kw.get('autoplay'))
         try:super().load(*args,**kw)
         finally:self.skip_unpause=False
 
+    def _command(self,*args):
+        if len(args)==3 and args[:2]==('set','pause'):
+            if self.gated:
+                # Load paused. Queue unpause only after gain is ready for sample zero.
+                self.pending_play=args[2]=='no'
+                args=('set','pause','yes')
+            if gain:gain.e71_pause(args[2]=='yes')
+        super()._command(*args)
+
     def _set(self,name,value):
-        if self.skip_unpause and name=='pause' and not value:
+        if not self.gated and self.skip_unpause and name=='pause' and not value:
             self.skip_unpause=False
             return
         super()._set(name,value)
 
+    def unload(self):
+        self.pending_play=False
+        super().unload()
+        self._finish_audio_swap(self._audio_swap)
+
+    def shutdown(self):
+        self.swap_timer.stop()
+        self._audio_timeout.stop()
+        self._audio_swap=self._audio_entry=self._audio_load=None
+        super().shutdown()
+
+    resume_floor=None
+    wake_events=None
+    reanchor=False
+
     def stop_native(self):
         self.cancel_wake()
+        self.resume_floor=None
+        self.reanchor=False
         super().stop_native()
 
-    def cancel_wake(self):
+    def cancel_wake(self,paused=False):
+        if self.waking is None:return
+        self.wake_events=None
         self.waking=None
         self.wake_timer.stop()
+        if paused:
+            self.reanchor=True
+            self._on_pause_changed(True)
 
     @property
     def time_pos(self):
         if self.waking is not None:return self.waking
-        return super().time_pos
+        pos=super().time_pos
+        if self.resume_floor is not None:
+            target,until=self.resume_floor
+            # CoreAudio can subtract output latency on its first clock update.
+            # Leave real discontinuities (including loop wraps) alone.
+            if time.monotonic()>=until or not self.playing:
+                self.resume_floor=None
+            elif pos is not None and 0 < target-pos < .080:
+                return target
+        return pos
 
     def sync_audio(self):
         if self.waking is None:super().sync_audio()
@@ -365,21 +507,30 @@ class AudioView(E53View):
     def seek_busy(self):
         return self.waking is not None or super().seek_busy()
 
+    def _queue_seek(self,target):
+        self.resume_floor=None
+        self.cancel_wake(paused=True)
+        super()._queue_seek(target)
+
     def seek(self,*a,**kw):
-        self.cancel_wake()
+        self.resume_floor=None
+        self.cancel_wake(paused=True)
         super().seek(*a,**kw)
 
     def _set_pause(self,paused):
+        if paused:self.resume_floor=None
         if self.waking is not None:
             if not paused:return
-            self.cancel_wake()
-        if self.native_video and not paused and self._silence_off and self.held is not None:
+            self.cancel_wake(paused=True)
+        if self.native_video and not paused and (self._silence_off or self.reanchor) and self.held is not None:
             self._resume_after=False
             self.waking=self.held
-            self._wake_audio()
-            self._queue_seek((self.held,True))
+            self.wake_entry=self._playing_entry
             self.started=time.monotonic()
+            self._silence_timer.stop()
+            self.wake_phase='drain'
             self.wake_timer.start()
+            self.check_wake()
             return
         super()._set_pause(paused)
 
@@ -387,26 +538,147 @@ class AudioView(E53View):
         if self.waking is not None:self.pause()
         else:super().toggle_pause()
 
+    def wake_command(self,phase,*args):
+        # Replies and events arrive on the same mpv thread. Each command owns
+        # a fresh mailbox so canceled replies cannot advance a later wake.
+        from collections import deque
+        box=self.wake_events=deque()
+        self.wake_phase=phase
+        def done(error,data):
+            box.append('error' if error else 'ok')
+        try:self.player.command_async(*args,callback=done)
+        except Exception:box.append('error')
+
+    def wake_seek(self):
+        self.wake_command('seek','seek',f'{self.waking:.9f}','absolute+exact')
+
     def check_wake(self):
         t=self.waking
         if t is None:return
-        # ao-reload also posts playback-restart. Require the target position
-        # as well as a drained seek queue before releasing the picture.
-        pos=self._state.get('time-pos')
-        if not super().seek_busy() and self._landed==(t,True) and pos is not None and abs(pos-t)<self.fd*.5:
-            self.cancel_wake()
-            super()._set_pause(False)
-        elif time.monotonic()-self.started>1.5:
-            self.cancel_wake()
+        if self.wake_entry!=self._playing_entry:
+            self.cancel_wake(paused=True)
+            return
+        if time.monotonic()-self.started>1.5:
+            # restore reads time_pos before stop_native clears the held target.
             self._state['pause']=False
             self.restore()
+            return
+        if self.wake_phase=='drain':
+            if super().seek_busy():return
+            if self._silence_off:
+                self._silence_off=False
+                self._command('set','audio-stream-silence','yes')
+                self.wake_command('reload','ao-reload')
+            else:self.wake_seek()
+            return
+        ids=self._mpv.MpvEventID
+        while self.wake_events:
+            event=self.wake_events.popleft()
+            phase=self.wake_phase
+            if event=='error':self.wake_phase='failed'
+            elif phase=='reload' and event=='ok':
+                self.wake_seek()
+                return
+            elif phase=='seek' and event=='ok':self.wake_phase='accepted'
+            elif phase in ('accepted','landed') and event==ids.SEEK:self.wake_phase='seeking'
+            elif phase=='seeking' and event==ids.PLAYBACK_RESTART:self.wake_phase='landed'
+            elif phase in ('seeking','landed') and event==ids.AUDIO_RECONFIG:
+                self.wake_seek()
+                return
+        pos=self._state.get('time-pos')
+        if self.wake_phase=='landed' and pos is not None and abs(pos-t)<self.fd*.5:
+            # A seek near the end of a long GOP can still be decoding.
+            # Wait for the actual surface when it has a known frame index.
+            shown=self.info5(10)
+            if shown>=0 and abs(shown-round(t/self.fd))>1:return
+            self._landed=(t,True)
+            self.reanchor=False
+            self.cancel_wake()
+            super()._set_pause(False)
+            self.resume_floor=(t,time.monotonic()+.080)
 
 class AudioWindow(main_window.MainWindow):
+    def _sync_mac_timeline_hover(self) -> None:
+        pos = QCursor.pos()
+        timeline = self.timeline
+        hovered = (self._controls_window_active() and QApplication.activePopupWidget() is None
+                   and self.childAt(self.mapFromGlobal(pos)) is timeline)
+        timeline.sync_ruler_hover(hovered)
+        # AppKit can drop Qt mouse moves and leave events after a Hide UI
+        # style change. Use the same hit test as fullscreen, without a new timer.
+        if self._fullscreen or self._mac_fs_pending is not None:
+            return
+        if hovered and self._window_drag_button is None and QWidget.mouseGrabber() in (None, timeline):
+            timeline.sync_fullscreen_cursor(timeline.mapFromGlobal(pos), QApplication.queryKeyboardModifiers())
+        elif timeline._trim_hover is not None and not timeline.is_dragging() and timeline._pan is None:
+            timeline._set_trim_hover(None)
+
+    # Finish the outgoing envelope before ffprobe, filesystem work or UI changes.
+    # _open_info normally starts a fade after probing. Consume that one here.
+    early_token=None
+    def open_path(self,path,probe=None):
+        v=self.video
+        if (self.worker is not None or self.info is None or self.audio is None
+                or not gain or not gain.e71_active()
+                or (v._audio_swap is not None and not v.gated)):
+            return super().open_path(path,probe)
+        def open_after_fade():
+            token=v._audio_swap
+            self.early_token=token
+            try:
+                super(AudioWindow,self).open_path(path,probe)
+                return self.early_token is None
+            finally:
+                if self.early_token is token:self.early_token=None
+        v.fade_for_replacement(open_after_fade,outgoing_audio=True)
+
+    def _error(self,*args,**kw):
+        if self.early_token is not None:
+            self.video._finish_audio_swap(self.early_token)
+        return super()._error(*args,**kw)
+
+    def _open_info(self,path,info,keep=None):
+        if keep is None and self.early_token is not None:
+            token,self.early_token=self.early_token,None
+            if token is self.video._audio_swap:
+                if not self._apply_open_info(path,info,keep):
+                    self.video._finish_audio_swap(token)
+            return
+        return super()._open_info(path,info,keep)
+
     def _apply_open_info(self,path,info,*a,**kw):
         self.video.control_run=(info.codec not in ('h264','hevc') or len(info.audio)!=1
             or info.pix_fmt not in ('yuv420p','yuv420p10le'))
         return super()._apply_open_info(path,info,*a,**kw)
 main_window.MainWindow=AudioWindow
 main_window.VideoView=AudioView
-
+# Sample coarse mouse motion without cancelling every in-flight keyframe.
+class ScrubView(AudioView):
+    pending_preview=None
+    def __init__(self,*args,**kw):
+        super().__init__(*args,**kw)
+        self.preview_timer=QTimer(self,interval=24,singleShot=True,timerType=Qt.TimerType.PreciseTimer)
+        self.preview_timer.timeout.connect(self.send_preview)
+    def send_preview(self):
+        target,self.pending_preview=self.pending_preview,None
+        if target is not None and self.native_video and self.drag_preview:
+            super().seek(target,False)
+            self.preview_timer.start()
+    def cancel_preview(self):
+        self.preview_timer.stop()
+        self.pending_preview=None
+    def seek(self,position,exact=True):
+        if self.native_video and self.drag_preview and not exact:
+            self.pending_preview=position
+            if not self.preview_timer.isActive():self.send_preview()
+            return
+        self.cancel_preview()
+        super().seek(position,exact)
+    def set_scrub_mode(self,enabled):
+        self.cancel_preview()
+        super().set_scrub_mode(enabled)
+    def stop_native(self):
+        self.cancel_preview()
+        super().stop_native()
+main_window.VideoView=ScrubView
 raise SystemExit(app.main())
