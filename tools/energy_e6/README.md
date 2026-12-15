@@ -1,15 +1,26 @@
-# macOS energy and audio prototype · E7
+# macOS playback prototype · E8.1c
 
-Review only. Stacked on #59 (E6.1, 49861f1). No production entry point, Windows, or packaging changes. The directory retains its E6 name to make the diff readable.
+Review only. This snapshot builds on #60 (E7) and #59 (E6.1). Keep the stack unmerged. Use this directory as the source baseline for E8.2. The normal application, Windows build and packaging are unchanged.
 
-## Review map
+## Run on Apple Silicon
 
-- [player.py](player.py) uses E53View and LoopWindow from #59, with E6.2–6.3 UI polling, hover, timeline and exact timecode changes. AudioWindow filters known unsupported formats before native open. AudioView adds a wake gate, paused replacement handling and an 18 ms timer for live swaps. Trace through the inherited VideoView and MainWindow methods in chikchik/.
-- [native.mm](native.mm) is unchanged. Include it in the review, especially e53_info(22), publication, loop memory, timestamp handling and teardown.
-- [gain.c](gain.c) wraps AudioOutputUnitStart in a private copy of libmpv. The post-render callback processes interleaved Float32 output. It uses a 4 ms attack and replacement fade, and decays the last sample into digital silence over 2 ms. This is experimental and assumes one player.
-- [run.zsh](run.zsh) assembles the renderer and audio wrapper in a temporary directory. It patches and ad-hoc signs only a disposable copy of Homebrew libmpv. Requires Apple Silicon, Xcode command line tools, Homebrew mpv and FFmpeg under /opt/homebrew, and the project Python environment. The local libmpv must link AudioUnit directly.
+Use the project Python environment, Xcode command line tools and Homebrew mpv and FFmpeg under /opt/homebrew. The local libmpv must link AudioUnit directly. From the repository root run `zsh tools/energy_e6/run.zsh --check` to compile, load and import without opening a window. Replace `--check` with a clip path for interactive playback. The launcher uses isolated temporary settings, starts muted and patches only a temporary copy of libmpv. Local recording probes and timing diagnostics are excluded.
 
-From the repository root run `zsh tools/energy_e6/run.zsh --check` to compile, load and import without opening a window. Pass a clip path instead of --check for interactive playback. Starts muted. This source adaptation omits the diagnostic recorder, benchmark driver and local paths. Measurements used separately packaged builds.
+## Changes since E7
+
+- [player.py](player.py) and [gain.c](gain.c) fade the outgoing audio before file probing and match the incoming playlist entry before restoring playback. Check interrupted swaps, unsupported output layouts, device changes and fallback.
+- After long pauses the player waits for the audio reload, exact seek and matching playback restart. Cancellation invalidates pending replies. A brief guard limits backward time updates on resume.
+- [native.mm](native.mm) serializes renderer writes on the worker and checks the request version before publishing. Field 22 retains the displayed buffer when a newer frame has already been queued. Releasing after a rest reuses the pinned index.
+- ScrubView samples coarse drag requests every 24 ms while motion continues. Rest and release discard pending previews. Fine seeks bypass sampling. AudioWindow restores the E1-Trim hover fix retained in E2 using the existing poll. The experimental E1 surface pool and E2 hidden-overlay optimization remain excluded.
+
+## Regression checks
+
+These observations come from separately packaged local builds on an M4 Pro. The source runner passed compilation and import. Its Homebrew libmpv targeted macOS 27.2 while the linker targeted 27.0. Older systems remain unverified.
+
+1. Drag rapidly in both directions on a long H.264 MKV, stop briefly and release. The picture should stay put and the playhead should follow it. In two E8.1b runs all 96 drags updated the preview and settled on the pinned frame. Six briefly reported a different renderer buffer in early samples. Screen visibility remains unconfirmed.
+2. Check exact zoomed and Alt seeks, then release during playback. All 20 exact seeks landed within 494 ms on the test clip. All 12 playback resumes succeeded. Verify both Trim edges after Hide UI, pointer exit and re-entry. The E8.1c hover test passed and the user confirmed the fix.
+3. Switch between H.264 and ProRes during playback and pause. Listen for clicks. E7.1c passed a local listening check. E7.2 passed 120 accelerated wakes and a ten-minute pause. Repeat audio tests on the integrated build.
+4. E8.2 covers zoom memory, 10-bit loops, fallback, JKL, timestamp handling and shutdown. E9 covers the outgoing picture shrinking on replacement.
 
 ## Battery results · M4 Pro · 14 Dec 2026
 
@@ -21,9 +32,3 @@ Whole-system watts on battery, audio decoding active at zero output. One pass pe
 | HEVC 4K MKV, fullscreen, VLC → release → E7, 175–425 s of 480 s | 5.92 | 4.11 | 4.15 | 22.9 → 9.8 |
 
 H.264 release used software decode, E7 used VideoToolbox. Both HEVC paths used VideoToolbox. The previous windowed VLC run measured 5.78 W. Reverse the order within each workload before claiming a lead over VLC. These data do not isolate the audio changes.
-
-## Audio and remaining issues
-
-- Forced early sync in E6.3 forwarded 1.003 s after a held 0.800 s position. No multi-frame jump observed in that baseline. E7 passed 24 accelerated wake cycles with a maximum forward step of one frame. The normal ten-minute idle timeout was not tested in real time.
-- Two PCM tones, 331 and 463 Hz. Maximum peak-normalized absolute second difference around pause fell from 1.0 to 0.045. A duplicate 128 ms segment on paused replacement disappeared in both repeats. Also exercised H.264/AAC ↔ ProRes/PCM, loop wrap and canceled wake. Callback metrics do not prove acoustic quality. The user heard one possible glitch in roughly 20 switches.
-- Existing visual regression also in 1.1.0. The outgoing picture briefly shrinks before the new picture appears. Inspect frame_size/reset_zoom and layer geometry before the first incoming frame. No transition fix included.
