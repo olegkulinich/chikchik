@@ -53,7 +53,8 @@ struct E53 {
  int64_t seekPTS=AV_NOPTS_VALUE;
  std::atomic<int> skipped{0}, anomaly{-1},before{-1};
  int skipCount=0;
- int previewMode=0;  // 1 = coarse, 2 = fine
+ int previewMode=0;  // 1 = coarse, 2 = fine, 3 = pin displayed frame
+ id pinned=nil; // ARC retains the displayed CVPixelBuffer until consumed or superseded.
 
  mpv_handle *audio;
  E53(CALayer *parent,const char *file,mpv_handle *player,double dt,int w,int h):fd(dt),width(w),height(h),path(file),audio(player){
@@ -65,11 +66,12 @@ struct E53 {
   [sync addRenderer:layer.sampleBufferRenderer];
   worker=std::thread([this]{@autoreleasepool{
    try{setup();run();}catch(const std::exception &e){fprintf(stderr,"E53 error %s\n",e.what());failed=true;}
+   [sync setRate:0];[layer.sampleBufferRenderer flush];
   }});
  }
  ~E53(){
-  dead=true;wake.notify_all();worker.join();
-  [sync setRate:0];[layer.sampleBufferRenderer flush];[layer removeFromSuperlayer];
+  {std::lock_guard guard(lock);dead=true;}wake.notify_all();worker.join();
+  [layer removeFromSuperlayer];
   av_packet_free(&pkt);av_frame_free(&frame);avcodec_free_context(&dec);avformat_close_input(&in);
  }
  void setup(){
@@ -139,8 +141,10 @@ struct E53 {
   if(!copy)throw std::bad_alloc();
   return {std::shared_ptr<AVFrame>(copy,[](AVFrame* f){av_frame_free(&f);}),cursor,pts+shift};
  }
- void pump(){
+ void pump(int version){
   while(!pending.empty() && layer.sampleBufferRenderer.readyForMoreMediaData){
+   std::lock_guard guard(lock);
+   if(dead || serial!=version)return;
    auto &b=pending.front();
    enqueue(b.image.get(),b.index,b.time,false);
    pending.pop_front();
@@ -153,7 +157,7 @@ struct E53 {
   if(cursor==n && frame->data[3])return true;
   if(!coarse && (cursor>=n || (n-cursor)*fd>2 || (cursor<0 && n>0)))seek(n);
   while(!dead){
-   if(!pending.empty())pump();
+   if(!pending.empty())pump(version);
    int rc=avcodec_receive_frame(dec,frame);
    if(rc==AVERROR(EAGAIN)){
     if(draining)return false;
@@ -206,21 +210,7 @@ struct E53 {
     recent.push_back(capture(0));
    }
    {std::lock_guard guard(lock);
-    if(version!=serial){
-     if(previewMode==3)return false;
-     if(!previewMode || !mode){
-      if(rate==0 && !previewMode && (int)llround(position/fd)==n && cursor<n)continue;
-      return false;
-     }
-     // Publish at least one usable picture even under a continuous stream
-     // of requests. If the pointer moved backwards meet it en route.
-     int newest=(int)llround(position/fd);
-     if(!coarse && newest<=n && newest>=cursor)n=newest;
-     if(!coarse && abs(newest-n)>30 && cursor<n){
-      // Still put a picture on screen during fast sweeps at intermediate zoom.
-      return true;
-     }
-    }
+    if(dead || version!=serial)return false;
    }
    if(coarse || cursor>=n)return true;
   }
@@ -295,9 +285,25 @@ struct E53 {
     }
    }
    if(current!=ver){
-    if(mode==3){current=ver;continue;}
-    [sync setRate:0];
-    if(!mode)[r flush];
+    {
+     std::lock_guard guard(lock);
+     if(dead || ver!=serial)continue;
+     [sync setRate:0];
+     if(mode==3){
+      current=ver;
+      if(pinned){
+       [r flush];
+       AVFrame image{};
+       image.data[3]=(uint8_t*)(__bridge void*)pinned;
+       enqueue(&image,(int)llround(pos/fd),pos,true);
+       pinned=nil;
+      }
+      [sync setRate:0 time:CMTimeMakeWithSeconds(pos,600000)];
+      pending.clear();recent.clear();clip.clear();cached=0;
+      continue;
+     }
+     if(!mode)[r flush];
+    }
     int n=std::max(0,(int)llround(pos/fd));
     current=ver;
     shift=0;finished=false;
@@ -308,6 +314,8 @@ struct E53 {
     if(mode==2 || (!speed && !mode && !recent.empty())){
      auto found=std::find_if(recent.rbegin(),recent.rend(),[n](const Buffer &b){return b.index==n;});
      if(found!=recent.rend()){
+      std::lock_guard guard(lock);
+      if(dead || ver!=serial)continue;
       [r flush];
       enqueue(found->image.get(),found->index,found->time,true);
       [sync setRate:0 time:CMTimeMakeWithSeconds(found->time,600000)];
@@ -317,11 +325,8 @@ struct E53 {
     }else recent.clear();
     if(!mode)recent.clear();
     if(!decode(n,ver,mode))continue;
-    std::unique_lock<std::mutex> publish(lock,std::defer_lock);
-    if(mode==1){
-     publish.lock();
-     if(previewMode!=1)continue;
-    }
+    std::lock_guard publish(lock);
+    if(dead || ver!=serial)continue;
     if(mode)[r flush];
     // Budget the *additional* buffers by measured surface size.
     auto pixel=(CVPixelBufferRef)frame->data[3];
@@ -350,6 +355,8 @@ struct E53 {
      double delta=audioPts-now;
      if(span && now>=begin*fd)delta=std::remainder(delta,span);
      if(fabs(delta)>.014 && fabs(delta)<.28){
+    std::lock_guard publish(lock);
+    if(dead || current!=serial)continue;
       [sync setRate:speed time:CMTimeMakeWithSeconds(now+delta,600000)];
      }
     }
@@ -357,7 +364,7 @@ struct E53 {
    if(r.status==AVQueuedSampleBufferRenderingStatusFailed)throw std::runtime_error("display failure");
    // Decode the head while the tail is still in the display queue. Never
    // flush the renderer at the boundary. PTS must keep increasing.
-   pump();
+   pump(current);
    while(speed && !finished && !dead){
     double now=CMTimeGetSeconds(sync.currentTime);
     bool tail=end && !cacheable && next>=end-std::min(36,capacity+7);
@@ -372,6 +379,8 @@ struct E53 {
      wraps++;
     }
     if(cacheable && next>=begin && next-begin<int(clip.size())){
+    std::lock_guard publish(lock);
+    if(dead || current!=serial)break;
      auto &b=clip[next-begin];
      scheduled=b.time+shift;
      enqueue(b.image.get(),b.index,scheduled,false);
@@ -391,6 +400,8 @@ struct E53 {
      finished=true;
      break;
     }
+    std::lock_guard publish(lock);
+    if(dead || current!=serial)break;
     if(cacheable && next==begin+int(clip.size())){
      clip.push_back(capture(0));
      cached=(int)clip.size();
@@ -407,7 +418,7 @@ struct E53 {
  }
  void preview(double pos,bool exact){
   std::lock_guard guard(lock);
-  previewMode=exact?2:1;
+  pinned=nil;previewMode=exact?2:1;
   position=pos;rate=0;serial++;wake.notify_all();
  }
  void update(double pos,double speed,bool hard){
@@ -420,7 +431,7 @@ struct E53 {
    if(limit && t<limit*fd && t>=(first-1)*fd && pos>=first*fd-.55 && pos<limit*fd+.1
       && fabs(std::remainder(t-pos,(limit-first)*fd))<.29)return;
   }
-  previewMode=0;position=pos;rate=speed;serial++;wake.notify_all();
+  pinned=nil;previewMode=0;position=pos;rate=speed;serial++;wake.notify_all();
  }
 };
 extern "C" void *e53_open(void *ptr,const char *path,mpv_handle *audio,double dt,int w,int h){
@@ -463,6 +474,7 @@ extern "C" double e53_info(void *p,int field){
   // Freeze the displayed surface, including when another keyframe is
   // decoded or queued but has not reached the screen.
   std::lock_guard guard(s.lock);
+  if(s.previewMode==3)return llround(s.position/s.fd);
   int index=s.last;
   CVPixelBufferRef pixel=nullptr;
   if(@available(macOS 14.4,*)){
@@ -477,13 +489,8 @@ extern "C" double e53_info(void *p,int field){
   }
   if(index>=0){
    s.position=index*s.fd;s.rate=0;s.previewMode=3;s.serial++;
-   if(pixel && index!=s.last){
-    [s.layer.sampleBufferRenderer flush];
-    AVFrame image{};
-    image.data[3]=(uint8_t*)pixel;
-    try{s.enqueue(&image,index,s.position,true);}catch(...){s.failed=true;}
-   }
-   [s.sync setRate:0 time:CMTimeMakeWithSeconds(s.position,600000)];
+   // Only the worker may mutate the renderer, even on release.
+   s.pinned=(pixel && index!=s.last)?(__bridge id)pixel:nil;
    s.wake.notify_all();
   }
   if(pixel)CVPixelBufferRelease(pixel);
