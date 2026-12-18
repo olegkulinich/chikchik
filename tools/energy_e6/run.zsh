@@ -22,15 +22,21 @@ codesign -fs - "$copy"
 
 # Keep the baseline renderer untouched. Resize the native child with its host.
 sed '/^    self.video.frame = CGRectMake/a\
-    CALayer *first = self.video.sublayers.firstObject; if ([first.name isEqualToString:@"E53Video"]) first.frame = self.video.bounds;
+    CALayer *first = self.video.sublayers.firstObject;\
+    const bool nativeVideo = [first.name isEqualToString:@"E53Video"];\
+    if (nativeVideo) first.frame = self.video.bounds;
+/^    const int width = visible /i\
+    // A pending mpv callback can bypass redraw. Zero both GL dimensions\
+    // in the same geometry snapshot without hiding the native layer.\
+    if (nativeVideo) visible = false;
 ' "$repo/chikchik/mac_iosurface.mm" > "$E6_WORK/layer.mm"
-grep -q 'first.frame = self.video.bounds' "$E6_WORK/layer.mm"
+grep -q 'if (nativeVideo) visible = false;' "$E6_WORK/layer.mm"
 cat "$here/native.mm" >> "$E6_WORK/layer.mm"
 xcrun clang++ -std=c++17 -arch arm64 -O2 -dynamiclib -fobjc-arc -Wno-deprecated-declarations \
     -I"$mpv/include" -I"$ff/include" "$E6_WORK/layer.mm" "$copy" \
     -L"$ff/lib" -lavformat -lavcodec -lavutil -framework AppKit -framework Foundation \
     -framework CoreGraphics -framework IOSurface -framework OpenGL -framework QuartzCore \
-    -framework AVFoundation -framework CoreVideo -framework CoreMedia -o "$QTC_MAC_IOSURFACE_LIB"
+    -framework AVFoundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -o "$QTC_MAC_IOSURFACE_LIB"
 
 export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 export DYLD_FALLBACK_LIBRARY_PATH="$mpv/lib:/opt/homebrew/lib:/usr/local/lib:/usr/lib"

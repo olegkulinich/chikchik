@@ -1,4 +1,4 @@
-"""Opt-in macOS E8.1c review entry point. Run via run.zsh."""
+"""Opt-in macOS E9 review entry point. Run via run.zsh."""
 import ctypes as ct
 import os
 from pathlib import Path
@@ -27,12 +27,14 @@ class E53View(main_window.VideoView):
     native_video=None
     held=None
     rate=1.
+    ending_shuttle=False
+    reverse_tick=False
     def __init__(self,*args,**kw):
         super().__init__(*args,**kw)
         lib=self._layer_lib
         ptr=ct.c_void_p
         for n,sig in dict(open=(ptr,ptr,ct.c_char_p,ptr,ct.c_double,ct.c_int,ct.c_int),close=(None,ptr),
-                          preview=(None,ptr,ct.c_double,ct.c_bool),
+                          preview=(None,ptr,ct.c_double,ct.c_int),
                           loop=(None,ptr,ct.c_double,ct.c_double),
                           set=(None,ptr,ct.c_double,ct.c_double,ct.c_bool),
                           info=(ct.c_double,ptr,ct.c_int)).items():
@@ -73,12 +75,21 @@ class E53View(main_window.VideoView):
     def restore(self,aid_override=False,sid_override=None):
         t=self.time_pos or 0.
         args,kw=self.saved
-        kw['autoplay']=self.playing
+        # While a replacement is gated, mpv is temporarily paused even
+        # when autoplay was requested. Give the fallback its own entry
+        # token so replies from the rejected audio-only load cannot win.
+        if getattr(self,'gated',False) and self._audio_load is None:
+            kw['autoplay']=self.pending_play
+            self._audio_swap=object()
+            self._audio_entry=None
+        else:
+            kw['autoplay']=self.playing
         path,size,aid,sid=args
         if aid_override:aid=None
         if sid_override:sid=sid_override
         if t>0:
             kw['decoder']=','.join(filter(None,[kw.get('decoder'),f'start={max(0,t-self.fd/4):.7f}']))
+        self.begin_picture_swap()
         self.stop_native()
         super().load(path,size,aid,sid,**kw)
         self.sync_layer_geometry()
@@ -86,6 +97,7 @@ class E53View(main_window.VideoView):
         if not callable(url) and Path(str(url)).suffix.lower() in (".mkv",".mov",".mp4",".m4v"):return
         return super().preload(url,*args,**kw)
     def load(self,path,frame_size,aid,sid=None,**kw):
+        self.begin_picture_swap()
         self.stop_native()
         self.loop_range=None
         self.rate=1.
@@ -127,6 +139,9 @@ class E53View(main_window.VideoView):
         self.tell(self.held,0)
     @property
     def time_pos(self):
+        if self.native_video and self.rate>1 and self.playing:
+            shown=self.info5(10)
+            if shown>=0:return shown*self.fd
         if self.native_video and self.held is not None and not self.playing:return self.held
         if self.native_video and self.loop_range and self.playing and not self.seek_busy():
             a,b=self.loop_range
@@ -136,6 +151,8 @@ class E53View(main_window.VideoView):
             if a<=now<b:return now
         return super().time_pos
     def _set_pause(self,paused):
+        if self.ending_shuttle and paused:
+            return super()._set_pause(True)
         if self.native_video:
             if paused:
                 was_playing=self.playing
@@ -171,9 +188,17 @@ class E53View(main_window.VideoView):
     def seek(self,position,exact=True):
         if not self.native_video:return super().seek(position,exact)
         t=max(0,round(position/self.fd))*self.fd
+        if self.reverse_tick:
+            # Keep the ramp clock advancing while the decoder is occupied.
+            # Only submit another target once the last one has finished.
+            shown=self.info5(10)
+            if shown>=0:self.held=shown*self.fd
+            if not self.info5(23):
+                self._layer_lib.e53_preview(self.native_video,t,4)
+            return
         if self.drag_preview:
             self.held=t
-            self._layer_lib.e53_preview(self.native_video,t,exact)
+            self._layer_lib.e53_preview(self.native_video,t,2 if exact else 1)
             if exact:self.refine.start()
             else:self.refine.stop()
             return
@@ -189,6 +214,8 @@ class E53View(main_window.VideoView):
         self.seek((self.time_pos or 0.)+(-1 if backward else 1)*self.fd)
     def set_speed(self,speed):
         self.rate=speed
+        if self.native_video and speed>1 and self.playing:
+            self.tell(super().time_pos or 0.,speed,False)
         super().set_speed(speed)
     def unload(self):
         self.stop_native()
@@ -199,6 +226,32 @@ class E53View(main_window.VideoView):
 
 main_window.VideoView=E53View
 class LoopWindow(main_window.MainWindow):
+    def _jkl_tick(self):
+        # Let the current reverse preview finish even on a long GOP.
+        v=self.video
+        if not v.native_video:return super()._jkl_tick()
+        v.reverse_tick=True
+        try:super()._jkl_tick()
+        finally:v.reverse_tick=False
+
+    def _jkl_end(self,resume=True):
+        v=self.video
+        state=self._jkl
+        if state is None or not v.native_video or v.at_end:
+            return super()._jkl_end(resume)
+        # Stop on the presented frame, not the faster audio clock or a
+        # reverse seek that is still decoding. Resume only after audio lands.
+        play_on=resume and state['was_playing']
+        picture=self._pin_picture()
+        if picture is None:return super()._jkl_end(resume)
+        v.ending_shuttle=True
+        try:
+            super()._jkl_end(resume=False)
+        finally:
+            v.ending_shuttle=False
+        v._queue_seek((picture,True))
+        if play_on:v.resume_after_seek()
+
     def _pin_picture(self):
         v=self.video
         v.cancel_preview();index=v.info5(22)
@@ -329,6 +382,62 @@ class AudioView(E53View):
         self.wake_timer.timeout.connect(self.check_wake)
         self._audio_timeout.timeout.disconnect()
         self._audio_timeout.timeout.connect(self.expire_swap)
+        lib=self._layer_lib
+        ptr=ct.c_void_p
+        lib.e9_hold.argtypes,lib.e9_hold.restype=(ptr,),ct.c_bool
+        lib.e9_redraw.argtypes,lib.e9_redraw.restype=(ptr,),None
+        lib.e9_reveal.argtypes,lib.e9_reveal.restype=(ptr,ptr,ct.c_bool),ct.c_bool
+        self.picture_timer=QTimer(self,interval=8,timerType=Qt.TimerType.PreciseTimer)
+        self.picture_timer.timeout.connect(self.check_picture)
+
+    picture_swap=None
+
+    def begin_picture_swap(self):
+        if not self.has_video or not self._layer_lib.e9_hold(self._native):return
+        self._geometry_key=None
+        self.picture_swap={"entry":None,"redraw":False,"deadline":time.monotonic()+3.5}
+        self.picture_timer.start()
+
+    def end_picture_swap(self,cancel=False):
+        self.picture_timer.stop()
+        self.picture_swap=None
+        if cancel and self._native:
+            self._layer_lib.e9_reveal(self._native,None,True)
+
+    def check_picture(self):
+        swap=self.picture_swap
+        if swap is None:return
+        entry=swap["entry"]
+        expired=time.monotonic()>=swap["deadline"]
+        if entry is False or expired or (entry is not None and entry==self.last_end):
+            # Avoid indefinite stale video. Native decode gets one mpv retry.
+            if expired and self.native_video and entry is not None and entry!=self.last_end:
+                self.restore()
+                return
+            self.unload()
+            self.has_video=False
+            self.sync_layer_geometry()
+            self.window().picture_failed()
+            return
+        if self.native_video:
+            # On M4 Pro the AV layer can fade in for several refreshes even
+            # with a displayed pixel buffer. Pre-roll behind the old picture
+            # while mpv loads, without delaying independent GL replacements.
+            if self.info5(0)!=1:
+                swap.pop("ready_at",None)
+                return
+            now=time.monotonic()
+            if now-swap.setdefault("ready_at",now)<.100:return
+        if entry is None or entry!=self._playing_entry or entry!=self._last_audio_restart:return
+        if not self.native_video and not swap["redraw"]:
+            if not all(self.display_size()):return
+            self.sync_layer_geometry()
+            self._layer_lib.e9_redraw(self._native)
+            swap["redraw"]=True
+            return
+        if self._layer_lib.e9_reveal(self._native,self.native_video,False):
+            self.end_picture_swap()
+            if "resume" in swap:self._finish_audio_swap(swap["resume"])
 
     def fade_for_replacement(self,load,*,outgoing_audio):
         # No outgoing track means there is no AudioUnit to acknowledge a fade.
@@ -366,19 +475,24 @@ class AudioView(E53View):
             raise
 
     def _loadfile(self,url,options,aid=E53View._KEEP,sid=E53View._KEEP,*,replacement=None):
-        if not self.gated:
+        picture=self.picture_swap
+        if not self.gated and picture is None:
             return super()._loadfile(url,options,aid,sid,replacement=replacement)
         token=self._audio_swap
+        def current():
+            if picture is not None:return picture is self.picture_swap
+            return token is self._audio_swap
         def tracked(error,data):
-            if token is not self._audio_swap:return
+            if not current():return
             entry=data.get('playlist_entry_id') if isinstance(data,dict) else None
             if error:
-                self._audio_file_ready.emit(token)
+                if picture is not None:picture["entry"]=False
+                if token is not None:self._audio_file_ready.emit(token)
                 return
             if entry is None:
                 # Older mpv replies. Ask for the selected playlist item in command order.
                 def selected(err,text):
-                    if err or token is not self._audio_swap or not isinstance(text,str):return
+                    if err or not current() or not isinstance(text,str):return
                     number,_,path=text.partition('|')
                     if number.isdecimal() and path==url:bind(int(number))
                 try:self.player.command_async('expand-text','${playlist/0/id}|${playlist/0/filename}',callback=selected)
@@ -386,12 +500,14 @@ class AudioView(E53View):
                 return
             bind(entry)
         def bind(entry):
-            if token is not self._audio_swap or entry is None:return
+            if not current() or entry is None:return
+            if picture is not None:picture["entry"]=entry
+            if token is None or token is not self._audio_swap:return
             self._audio_entry=(entry,token)
             if entry in (self._last_audio_restart,self.last_end):
                 self._audio_file_ready.emit(token)
         def reply(err,data):
-            if token is not self._audio_swap:return
+            if not current():return
             if not err:return tracked(err,data)
             try:
                 self.player.command_async('loadfile',url,'replace',callback=tracked)
@@ -422,6 +538,10 @@ class AudioView(E53View):
         if not self.gated:return super()._finish_audio_swap(swap)
         entry=self._audio_entry
         resume=self.pending_play and entry and entry[0]==self._playing_entry and entry[0]!=self.last_end
+        if (resume and self.picture_swap is not None and self.native_video
+                and self.picture_swap["entry"]==entry[0]):
+            self.picture_swap["resume"]=swap
+            return
         self._audio_timeout.stop()
         self.swap_timer.stop()
         self._audio_swap=self._audio_entry=self._audio_load=None
@@ -458,11 +578,13 @@ class AudioView(E53View):
         super()._set(name,value)
 
     def unload(self):
+        self.end_picture_swap(cancel=True)
         self.pending_play=False
         super().unload()
         self._finish_audio_swap(self._audio_swap)
 
     def shutdown(self):
+        self.end_picture_swap(cancel=True)
         self.swap_timer.stop()
         self._audio_timeout.stop()
         self._audio_swap=self._audio_entry=self._audio_load=None
@@ -598,6 +720,15 @@ class AudioView(E53View):
             self.resume_floor=(t,time.monotonic()+.080)
 
 class AudioWindow(main_window.MainWindow):
+    def picture_failed(self):
+        self.source=self.info=self.audio=self.subtitle=None
+        self.timeline.set_duration(0.)
+        self.timeline.set_position(0.)
+        self._set_media_title()
+        self._update_enabled()
+        self.toast.show_message("Could not display video",action=False,ms=3500)
+
+
     def _sync_mac_timeline_hover(self) -> None:
         pos = QCursor.pos()
         timeline = self.timeline
