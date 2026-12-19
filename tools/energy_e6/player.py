@@ -82,6 +82,7 @@ class E53View(main_window.VideoView):
             kw['autoplay']=self.pending_play
             self._audio_swap=object()
             self._audio_entry=None
+            self._audio_timeout.start()
         else:
             kw['autoplay']=self.playing
         path,size,aid,sid=args
@@ -129,7 +130,11 @@ class E53View(main_window.VideoView):
         super().set_subtitle(sid)
     def display_size(self):
         if self.native_video:return self.frame_size
-        return super().display_size()
+        size=super().display_size()
+        # mpv can report the encoded axes on a quarter-turn MOV/MP4. The
+        # probed crop space already accounts for rotation. Preserve SAR sizes.
+        if size==self.frame_size[::-1]:return self.frame_size
+        return size
     def _layer_geometry(self):
         if not self.native_video:return super()._layer_geometry()
         r=self.video_rect()
@@ -242,7 +247,7 @@ class LoopWindow(main_window.MainWindow):
         # Stop on the presented frame, not the faster audio clock or a
         # reverse seek that is still decoding. Resume only after audio lands.
         play_on=resume and state['was_playing']
-        picture=self._pin_picture()
+        picture=self._pin_picture(resume=play_on and state['mode']=='seek')
         if picture is None:return super()._jkl_end(resume)
         v.ending_shuttle=True
         try:
@@ -252,9 +257,9 @@ class LoopWindow(main_window.MainWindow):
         v._queue_seek((picture,True))
         if play_on:v.resume_after_seek()
 
-    def _pin_picture(self):
+    def _pin_picture(self,resume=False):
         v=self.video
-        v.cancel_preview();index=v.info5(22)
+        v.cancel_preview();index=v.info5(24 if resume else 22)
         if index<0:return None
         v.held=index*v.fd
         self.timeline.show_position(v.held)
@@ -404,6 +409,24 @@ class AudioView(E53View):
         if cancel and self._native:
             self._layer_lib.e9_reveal(self._native,None,True)
 
+    def request_display_size(self,swap):
+        # Observed dimensions may still belong to the outgoing file. Unchanged
+        # properties need not emit a notification. Read both in one mpv command.
+        swap["querying"]=True
+        def reply(error,text):
+            if self.picture_swap is not swap:return
+            if not error and isinstance(text,str):
+                fields=text.split('|')
+                if len(fields)==3 and all(v.isdecimal() for v in fields):
+                    entry,w,h=map(int,fields)
+                    if entry==swap["entry"] and w and h:
+                        swap["size"]=(w,h)
+            swap["querying"]=False
+        try:
+            self.player.command_async('expand-text','${playlist/0/id}|${dwidth}|${dheight}',callback=reply)
+        except Exception:
+            reply(True,None)
+
     def check_picture(self):
         swap=self.picture_swap
         if swap is None:return
@@ -423,14 +446,21 @@ class AudioView(E53View):
             # On M4 Pro the AV layer can fade in for several refreshes even
             # with a displayed pixel buffer. Pre-roll behind the old picture
             # while mpv loads, without delaying independent GL replacements.
-            if self.info5(0)!=1:
+            ready=self.info5(0)
+            if ready<0:
+                self.restore()
+                return
+            if ready!=1:
                 swap.pop("ready_at",None)
                 return
             now=time.monotonic()
             if now-swap.setdefault("ready_at",now)<.100:return
         if entry is None or entry!=self._playing_entry or entry!=self._last_audio_restart:return
         if not self.native_video and not swap["redraw"]:
-            if not all(self.display_size()):return
+            if "size" not in swap:
+                if not swap.get("querying"):self.request_display_size(swap)
+                return
+            self._state['dwidth'],self._state['dheight']=swap["size"]
             self.sync_layer_geometry()
             self._layer_lib.e9_redraw(self._native)
             swap["redraw"]=True
@@ -528,6 +558,9 @@ class AudioView(E53View):
         super()._on_event(event)
 
     def expire_swap(self):
+        # A live native replacement owns its own deadline even if the
+        # audio-only load has not yet reported PLAYBACK_RESTART.
+        if self.gated and self.native_video and self.picture_swap is not None:return
         if self.gated:
             self._command('stop')
             self.pending_play=False
@@ -538,16 +571,22 @@ class AudioView(E53View):
         if not self.gated:return super()._finish_audio_swap(swap)
         entry=self._audio_entry
         resume=self.pending_play and entry and entry[0]==self._playing_entry and entry[0]!=self.last_end
-        if (resume and self.picture_swap is not None and self.native_video
+        # Once the entry has restarted, only the picture deadline owns the wait.
+        # Hold audio through both native and GL reveals, including the mpv retry.
+        self._audio_timeout.stop()
+        if (entry and entry[0]==self._playing_entry and entry[0]!=self.last_end
+                and self.picture_swap is not None
                 and self.picture_swap["entry"]==entry[0]):
             self.picture_swap["resume"]=swap
             return
-        self._audio_timeout.stop()
         self.swap_timer.stop()
         self._audio_swap=self._audio_entry=self._audio_load=None
         self.gated=self.pending_play=False
         gain.e71_gate(0)
         if resume:
+            if self.native_video:
+                self.tell(self.held or 0.,self.rate)
+                self.held=None
             self._state['pause']=False
             self._set('pause',False)
 
@@ -567,6 +606,7 @@ class AudioView(E53View):
             if self.gated:
                 # Load paused. Queue unpause only after gain is ready for sample zero.
                 self.pending_play=args[2]=='no'
+                self._state['pause']=True
                 args=('set','pause','yes')
             if gain:gain.e71_pause(args[2]=='yes')
         super()._command(*args)
@@ -624,6 +664,7 @@ class AudioView(E53View):
         return pos
 
     def sync_audio(self):
+        if self.gated or self.picture_swap is not None:return
         if self.waking is None:super().sync_audio()
 
     def seek_busy(self):
@@ -640,6 +681,9 @@ class AudioView(E53View):
         super().seek(*a,**kw)
 
     def _set_pause(self,paused):
+        if self.gated and self.picture_swap is not None:
+            self.pending_play=not paused
+            return
         if paused:self.resume_floor=None
         if self.waking is not None:
             if not paused:return
@@ -657,6 +701,9 @@ class AudioView(E53View):
         super()._set_pause(paused)
 
     def toggle_pause(self):
+        if self.gated and self.picture_swap is not None:
+            self.pending_play=not self.pending_play
+            return
         if self.waking is not None:self.pause()
         else:super().toggle_pause()
 
@@ -725,6 +772,8 @@ class AudioWindow(main_window.MainWindow):
         self.timeline.set_duration(0.)
         self.timeline.set_position(0.)
         self._set_media_title()
+        self.video.update()
+        self._sync_window_recents()
         self._update_enabled()
         self.toast.show_message("Could not display video",action=False,ms=3500)
 
