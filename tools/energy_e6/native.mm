@@ -57,6 +57,7 @@ struct E53 {
  std::atomic<int> skipped{0}, anomaly{-1},before{-1};
  int skipCount=0;
  int previewMode=0;  // 1 = coarse, 2 = fine, 3 = pin displayed frame, 4 = reverse
+ bool resumeLead=false; // Only an automatic resume after J may request a forward buffer.
  id pinned=nil; // ARC retains the displayed CVPixelBuffer until consumed or superseded.
 
  mpv_handle *audio;
@@ -188,7 +189,10 @@ struct E53 {
   }
   bool open(AVCodecParameters *p){
    auto avcc=[NSData dataWithBytes:p->extradata length:p->extradata_size];
-   auto ext=@{(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:@{@"avcC":avcc}};
+   auto ext=@{(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:@{@"avcC":avcc},
+              (__bridge NSString*)kCMFormatDescriptionExtension_ColorPrimaries:(__bridge NSString*)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+              (__bridge NSString*)kCMFormatDescriptionExtension_TransferFunction:(__bridge NSString*)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+              (__bridge NSString*)kCMFormatDescriptionExtension_YCbCrMatrix:(__bridge NSString*)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2};
    if(CMVideoFormatDescriptionCreate(NULL,kCMVideoCodecType_H264,p->width,p->height,
       (__bridge CFDictionaryRef)ext,&fmt))return false;
    auto attrs=@{(__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey:@{},
@@ -219,6 +223,18 @@ struct E53 {
  };
  std::unique_ptr<Burst> burst;
  bool burstDisabled=false;
+ // Drain before the callback slots go out of scope, including on exceptions.
+ // Never wait with the UI lock held. Bound outstanding work on cancellation.
+ struct Batch {
+  VTDecompressionSessionRef session;
+  int queued=0;
+  bool drain(){
+   if(!queued)return true;
+   queued=0;
+   return !VTDecompressionSessionWaitForAsynchronousFrames(session);
+  }
+  ~Batch(){drain();}
+ };
  bool fillRange(int lo,int hi,int &version,std::deque<Buffer>& result,bool ahead=false){
   auto p=stream->codecpar;
   if(burstDisabled || width>1920 || height>1080 || p->codec_id!=AV_CODEC_ID_H264 || p->format!=AV_PIX_FMT_YUV420P ||
@@ -235,16 +251,22 @@ struct E53 {
   std::vector<id> pixels(hi-lo+1);
   std::vector<double> times(hi-lo+1);
   std::atomic<bool> error{false};
+  Batch batch{burst->session};
   int base=-1,left=0;
   constexpr int maxRange=600,reorder=16;
   bool seen[maxRange+reorder+1]={},cancelled=false;
-  while(!dead && !error){
-   {std::lock_guard guard(lock);
-    if(serial!=version){
-     if(!ahead || previewMode!=4){cancelled=true;break;}
-     if(presentRecent(int(llround(position/fd)),serial))version=serial;
-    }
-   }
+  auto obsolete=[&]{
+   std::lock_guard guard(lock);
+   if(dead)return true;
+   if(serial==version)return false;
+   if(!ahead || previewMode!=4)return true;
+   int target=int(llround(position/fd));
+   if(presentRecent(target,serial)){version=serial;return false;}
+   // A miss inside the incoming range still needs this batch.
+   return target<lo || target>hi;
+  };
+  while(!error){
+   if(obsolete()){cancelled=true;break;}
    av_packet_unref(pkt);
    if(av_read_frame(in,pkt)<0)break;
    if(pkt->stream_index!=stream->index)continue;
@@ -275,13 +297,22 @@ struct E53 {
    seen[i-base]=true;
    bool keep=i>=lo && i<=hi;
    if(keep)times[i-lo]=t;
-   if(!burst->submit(pkt,keep?&pixels[i-lo]:nullptr,&error))break;
+   ++batch.queued;
+   if(!burst->submit(pkt,keep?&pixels[i-lo]:nullptr,&error)){error=true;break;}
+   if(batch.queued>=32 && !batch.drain()){error=true;break;}
    if(i<=hi && --left==0)break;
   }
   av_packet_unref(pkt);
   // Do not release or read callback slots until VT has finished.
-  auto status=VTDecompressionSessionWaitForAsynchronousFrames(burst->session);
-  bool valid=!status && base>=0 && !left && !error && !cancelled && !dead;
+  if(!batch.drain())error=true;
+  if(!cancelled)cancelled=obsolete();
+  // EOF, a non-IDR key or a long/irregular GOP only reject this range.
+  if(error || cancelled || base<0 || left){
+   if(error && !cancelled)burstDisabled=true;
+   burst.reset();
+   return false;
+  }
+  bool valid=true;
   size_t total=0;
   for(auto &b:result)total+=storageBytes(b.pixel());
   for(id surface:pixels){
@@ -290,7 +321,7 @@ struct E53 {
       !CVPixelBufferGetIOSurface(pixel) || (total+=storageBytes(pixel))>(288ULL<<20))valid=false;
   }
   if(!valid){
-   if(!cancelled && !dead)burstDisabled=true;
+   burstDisabled=true;
    burst.reset();
    return false;
   }
@@ -428,10 +459,10 @@ struct E53 {
   double shift=0, span=0, scheduled=0;
   int next=0, capacity=0;
   bool cacheable=false;
-  bool finished=false,reverse=false;
+  bool finished=false;
   double appliedRate=0;
   while(!dead) @autoreleasepool{
-   double pos,speed;int ver,mode;
+   double pos,speed;int ver,mode;bool resume;
    {std::unique_lock guard(lock);
     if(current==serial){
      if(!rate)wake.wait(guard,[&]{return dead||current!=serial;});
@@ -439,6 +470,8 @@ struct E53 {
     }
     if(dead)return;
     ver=serial;pos=position;speed=rate;mode=previewMode;
+    resume=resumeLead && !mode;
+    if(resume)resumeLead=false;
     // A shuttle ramp changes the clock rate, not the decode position.
     if(current==ver && speed && speed!=appliedRate){
      [sync setRate:speed];
@@ -465,7 +498,7 @@ struct E53 {
    }
    if(current!=ver){
     {
-     std::lock_guard guard(lock);
+     std::unique_lock guard(lock);
      if(dead || ver!=serial)continue;
      [sync setRate:0];
      if(mode==3){
@@ -476,6 +509,7 @@ struct E53 {
        pinned=nil;
       }
       [sync setRate:0 time:CMTimeMakeWithSeconds(pos,600000)];
+      guard.unlock();
       pending.clear();recent.clear();clip.clear();cached=0;
       // The decoder may have advanced past the pinned picture.
       av_frame_unref(frame);
@@ -491,8 +525,7 @@ struct E53 {
     if(!speed || n>=end)end=0;
     span=end?(end-begin)*fd:0;
     loopLength=0;
-    bool resume=reverse && !mode && speed==1 && !end;
-    reverse=mode==4;
+    bool reverse=mode==4;
     if(reverse){
      mode=2;
      if(recent.empty() || n<recent.front().index || n>recent.back().index){
@@ -517,7 +550,7 @@ struct E53 {
     // On release, play a short contiguous lead while the normal decoder
     // catches up from the keyframe. pump() feeds it during pre-roll.
     int lead=std::min(recentCapacity,int(1.5/fd)+1);
-    if(resume && lead>1 && fillRange(n,n+lead-1,ver,pending)){
+    if(resume && !end && lead>1 && fillRange(n,n+lead-1,ver,pending)){
      burst.reset();
      std::unique_lock guard(lock);
      if(dead || ver!=serial)continue;
@@ -646,6 +679,7 @@ struct E53 {
  }
  void preview(double pos,int mode){
   std::lock_guard guard(lock);
+  resumeLead=false;
   pinned=nil;previewMode=mode;
   position=pos;rate=0;serial++;wake.notify_all();
  }
@@ -665,6 +699,7 @@ struct E53 {
    if(limit && t<limit*fd && t>=(first-1)*fd && pos>=first*fd-.55 && pos<limit*fd+.1
       && fabs(std::remainder(t-pos,(limit-first)*fd))<.29)return;
   }
+  resumeLead=resumeLead && previewMode==3 && speed==1 && fabs(pos-position)<fd;
   pinned=nil;previewMode=0;position=pos;rate=speed;serial++;wake.notify_all();
  }
 };
@@ -708,6 +743,7 @@ extern "C" double e53_info(void *p,int field){
   std::lock_guard guard(s.lock);
   return (s.previewMode==2 || s.previewMode==4) && s.completedSerial!=s.serial;
  }
+ case 24: // Pin for immediate J release into playback.
  case 22:{
   // Freeze the displayed surface, including when another keyframe is
   // decoded or queued but has not reached the screen.
@@ -726,6 +762,7 @@ extern "C" double e53_info(void *p,int field){
    }
   }
   if(index>=0){
+   s.resumeLead=field==24;
    s.position=index*s.fd;s.rate=0;s.previewMode=3;s.serial++;
    // Only the worker may mutate the renderer, even on release.
    s.pinned=(pixel && index!=s.last)?(__bridge id)pixel:nil;
