@@ -1,30 +1,40 @@
-"""E2 build 2 (A): warm up OpenGL in a background thread while Python imports Qt.
+"""Background GPU driver warm-up while Python imports Qt (Windows only).
 
-On the user's PC the first `winId()` (native window + OpenGL driver load, ~290 ms) and
-the GL render context (~250 ms) are the biggest startup costs. Loading opengl32.dll and
-the driver's ICD here, in parallel with the imports, may take some of that off the main
-thread. Invisible: the window is 1×1, never shown, destroyed in the same thread.
-
-Hidden switch QTC_GL_WARM (Windows only):
+OpenGL path (QTC_VIDEO_BACKEND=opengl, QTC_GL_WARM):
   0 — off
   1 — load opengl32.dll + pick a pixel format on a hidden window (loads the driver ICD)
   2 / unset — 1 + create a dummy GL context, make it current, read GL_RENDERER, delete it
-    (default since E2 build 2 bench: native window ~290 → ~195 ms; level 1 ~220)
+
+D3D11 path (default on Windows, QTC_D3D11_WARM):
+  0 — off
+  1 — create a hardware D3D11 device on a background thread and keep it alive until
+      `release()` (after uncloak / exit) so the D3D11 driver stays loaded across Qt's
+      first `winId()` and mpv's `vo=gpu-next` initialization
+  2 / unset — 1 + preload mpv-2.dll / libmpv-2.dll in the same background thread
 
 No Qt imports: app.py starts this before PySide6 — in the frozen app already from
-`packaging/windows/pyi_rth_chikchik.py` (F build 4), before PyInstaller's own hooks load QtCore.
+`packaging/windows/pyi_rth_chikchik.py`, before PyInstaller's own hooks load QtCore.
 """
 from __future__ import annotations
 
 import os
 import sys
 import threading
+from pathlib import Path
 from .video_backend import USE_D3D11
 
 from . import startup_log
 
 _value = os.environ.get("QTC_GL_WARM", "").strip()
 LEVEL = int(_value) if _value.isdigit() else 2
+
+_d3d11_value = os.environ.get("QTC_D3D11_WARM", "").strip()
+D3D11_LEVEL = int(_d3d11_value) if _d3d11_value.isdigit() else 2
+
+_d3d11_lock = threading.Lock()
+_d3d11_held: list = []
+_d3d11_released = False
+_mpv_dll_handle = None
 
 
 def _warm(level: int) -> None:
@@ -113,15 +123,116 @@ def _run(level: int) -> None:
         startup_log.mark(f"GL warm: failed · {exc}")
 
 
+def _com_release(ptr) -> None:
+    import ctypes
+
+    if ptr and ptr.value:
+        vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(vtbl[2])(ptr)
+        ptr.value = None
+
+
+def _find_mpv_dll() -> Path | None:
+    candidates = [Path(__file__).resolve().parent.parent]
+    if getattr(sys, "frozen", False):
+        candidates.insert(0, Path(sys.executable).resolve().parent)
+        bundle_dir = getattr(sys, "_MEIPASS", None)
+        if bundle_dir:
+            candidates.insert(0, Path(bundle_dir))
+    for directory in candidates:
+        if not directory.is_dir():
+            continue
+        for name in ("mpv-2.dll", "libmpv-2.dll", "mpv-1.dll"):
+            path = directory / name
+            if path.is_file():
+                return path
+    return None
+
+
+def _warm_d3d11(level: int) -> None:
+    import ctypes
+
+    global _mpv_dll_handle
+
+    d3d11 = ctypes.WinDLL("d3d11")
+    d3d11.D3D11CreateDevice.restype = ctypes.c_long
+    d3d11.D3D11CreateDevice.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    dev = ctypes.c_void_p()
+    ctx = ctypes.c_void_p()
+    # D3D_DRIVER_TYPE_HARDWARE = 1, D3D11_SDK_VERSION = 7
+    hr = d3d11.D3D11CreateDevice(None, 1, None, 0, None, 0, 7,
+                                 ctypes.byref(dev), None, ctypes.byref(ctx))
+    if hr < 0:
+        startup_log.mark(f"D3D11 warm: create failed (HRESULT 0x{hr & 0xffffffff:08x})")
+    else:
+        release_now = False
+        with _d3d11_lock:
+            if _d3d11_released:
+                release_now = True
+            else:
+                _d3d11_held.extend((ctx, dev))
+        if release_now:
+            _com_release(ctx)
+            _com_release(dev)
+        startup_log.mark("D3D11 warm: device ready")
+
+    if level >= 2:
+        dll = _find_mpv_dll()
+        if dll is not None:
+            _mpv_dll_handle = ctypes.CDLL(str(dll))
+            startup_log.mark(f"D3D11 warm: {dll.name} loaded")
+
+
+def _run_d3d11(level: int) -> None:
+    try:
+        _warm_d3d11(level)
+        startup_log.mark("D3D11 warm: done")
+    except Exception as exc:                     # never let the warm-up hurt the start
+        startup_log.mark(f"D3D11 warm: failed · {exc}")
+
+
+def release() -> None:
+    """Release the held warm-up D3D11 device once mpv has initialized (or on exit)."""
+    global _d3d11_released
+    if sys.platform != "win32":
+        return
+    with _d3d11_lock:
+        _d3d11_released = True
+        objs, _d3d11_held[:] = list(_d3d11_held), []
+    for obj in objs:
+        try:
+            _com_release(obj)
+        except Exception:
+            pass
+
+
 _started = False
 
 
 def start() -> None:
     """Idempotent: F build 4 calls it from the PyInstaller runtime hook, app.py again."""
     global _started
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _started:
         return
-    if USE_D3D11 or LEVEL <= 0 or _started:
+    if USE_D3D11:
+        if D3D11_LEVEL <= 0:
+            return
+        _started = True
+        threading.Thread(target=_run_d3d11, args=(D3D11_LEVEL,), name="d3d11-warm", daemon=True).start()
+        startup_log.mark(f"D3D11 warm: thread started (level {D3D11_LEVEL})")
+        return
+    if LEVEL <= 0:
         return
     _started = True
     threading.Thread(target=_run, args=(LEVEL,), name="gl-warm", daemon=True).start()

@@ -225,6 +225,7 @@ def main() -> int:
                 startup_log.mark("DwmFlush before uncloak")
             theme.cloak(window, False)
             startup_log.mark(f"window uncloaked ({source})")
+            gl_warm.release()
             if not paths:
                 startup_log.finish("done: no file")
 
@@ -275,6 +276,7 @@ def main() -> int:
     try:
         return app.exec()
     finally:
+        gl_warm.release()
         if USE_D3D11:
             import shiboken6
             player = window.video.player
