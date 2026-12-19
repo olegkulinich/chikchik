@@ -247,14 +247,14 @@ def main() -> int:
 
         window.video.surface_ready.connect(show_initial_surface, Qt.QueuedConnection)
         if paths:
-            window.video._seek_done.connect(show_initial_surface, Qt.QueuedConnection)
+            window.video.first_frame_ready.connect(show_initial_surface, Qt.QueuedConnection)
         if startup_log.ENABLED and paths:
             def finish_native_trace():
                 if uncloaked and window.video._startup_restart:
                     startup_log.finish("D3D11: window shown and mpv ready (screen timed externally)")
 
             window.video.surface_ready.connect(finish_native_trace, Qt.QueuedConnection)
-            window.video._seek_done.connect(finish_native_trace, Qt.QueuedConnection)
+            window.video.first_frame_ready.connect(finish_native_trace, Qt.QueuedConnection)
     elif USE_IOSURFACE:
         QTimer.singleShot(0, window, lambda: uncloak("IOSurface window shown"))
     else:

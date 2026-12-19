@@ -115,6 +115,7 @@ class D3D11Surface(QWidget):
     CROP_DRAG_PANEL_FADE_MS = 100
 
     surface_ready = Signal()
+    first_frame_ready = Signal()
     _replacement_ready = Signal(object)
     _replacement_paused = Signal(object)
     _replacement_captured = Signal(object, object)
@@ -623,6 +624,7 @@ class D3D11Surface(QWidget):
         if not self._first_frame_ready:
             self._first_frame_ready = True
             self.sync_surface()
+            self.first_frame_ready.emit()
 
     def prepare_file_replacement(self, open_file):
         """Deliver a snapshot of the outgoing viewport without waiting on mpv in Qt."""
@@ -925,7 +927,7 @@ class D3D11Surface(QWidget):
         # During a captured replacement the overlay covers it without moving it.
         # If capture failed, clip it past the edge of its actual native parent.
         frozen = self._replacement_image is not None
-        preroll = not self._first_frame_ready or (
+        preroll = not (self._ready and self._first_frame_ready) or (
             self._replacement_token is not None and not frozen)
         layer_visible = not preroll and getattr(self, "has_video", False)
         self._sync_pill_fades(
@@ -1008,6 +1010,8 @@ class D3D11Surface(QWidget):
         painter.end()
         if not self._ready:
             self._ready = True
+            if self._first_frame_ready:
+                self.sync_surface()
             self.surface_ready.emit()
 
     def update(self, *args):

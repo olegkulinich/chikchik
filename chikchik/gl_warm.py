@@ -7,10 +7,10 @@ OpenGL path (QTC_VIDEO_BACKEND=opengl, QTC_GL_WARM):
 
 D3D11 path (default on Windows, QTC_D3D11_WARM):
   0 — off
-  1 — create a hardware D3D11 device on a background thread and keep it alive until
-      `release()` (after uncloak / exit) so the D3D11 driver stays loaded across Qt's
-      first `winId()` and mpv's `vo=gpu-next` initialization
-  2 / unset — 1 + preload mpv-2.dll / libmpv-2.dll in the same background thread
+  1 / unset — create a hardware D3D11 device on a background thread and keep it alive
+      until `release()` (after uncloak / exit) so the D3D11 driver stays loaded across
+      Qt's first `winId()` and mpv's `vo=gpu-next` initialization
+  2 — 1 + preload mpv-2.dll / libmpv-2.dll in the same background thread
 
 No Qt imports: app.py starts this before PySide6 — in the frozen app already from
 `packaging/windows/pyi_rth_chikchik.py`, before PyInstaller's own hooks load QtCore.
@@ -29,7 +29,7 @@ _value = os.environ.get("QTC_GL_WARM", "").strip()
 LEVEL = int(_value) if _value.isdigit() else 2
 
 _d3d11_value = os.environ.get("QTC_D3D11_WARM", "").strip()
-D3D11_LEVEL = int(_d3d11_value) if _d3d11_value.isdigit() else 2
+D3D11_LEVEL = int(_d3d11_value) if _d3d11_value.isdigit() else 1
 
 _d3d11_lock = threading.Lock()
 _d3d11_held: list = []
