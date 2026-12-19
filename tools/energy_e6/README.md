@@ -1,16 +1,23 @@
-# macOS playback prototype · E9.1
+# macOS playback prototype · E9.4
 
-Review only. This prototype builds on #61 (E8.1c, 72f1120), #60 (E7) and #59 (E6.1). Keep the stack unmerged. The normal application, Windows build and packaging are unchanged.
+Review only. This prototype builds on #62 (E9.1, d941c28), #61 (E8.1c, 72f1120), #60 (E7) and #59 (E6.1). Keep the stack unmerged. The normal application, Windows build and packaging are unchanged.
 
 ## Run on Apple Silicon
 
 Use the project Python environment, Xcode command line tools and Homebrew mpv and FFmpeg under /opt/homebrew. The local libmpv must link AudioUnit directly. From the repository root run `zsh tools/energy_e6/run.zsh --check` to compile, load and import without opening a window. Replace `--check` with a clip path for interactive playback. The launcher uses isolated temporary settings, starts muted and patches only a temporary copy of libmpv. Local recording probes and timing diagnostics are excluded.
 
-## Switching files in E9.1
+## Reverse shuttle in E9.4
+
+- During J prefetch, serve exact hits and finish work that covers the latest target. Cancel obsolete work on an overshoot, loop wrap, pin or switch. Drain at most 32 queued VideoToolbox submissions at a time outside the UI lock. The 288 MiB limit covers additional cached surfaces only. Decoder pools and the rest of the process require separate memory.
+- Reject the affected range on EOF, an open GOP, an excessive distance from the keyframe or an irregular timestamp. Retry on subsequent ranges. Session and surface failures can still disable the fast path for that clip. Pass BT.709 color metadata to the hardware decoder even when only the container carries it.
+- Field 24 pins the shown frame for automatic J release to 1×. Field 22 pins without a forward buffer for K, paused release and scrub. Verify K followed by a delayed Space and J release near EOF. Repeat 8× and 16× across a loop boundary, switch files and close during a long batch. Check a >600-frame GOP followed by normal GOPs and a container-only BT.709 source.
+
+## Switching files in E9.3
 
 - On replacement or native fallback keep the last visible layer at its original geometry over an opaque backing. The new layer can reset zoom behind it. A newer load replaces only the pending layer. Disable implicit changes and discard outstanding GL submissions for the old layer.
 - Match the incoming mpv playlist entry and restart. For GL request a new render and wait for its surface. For native playback check the presentation layer and displayed pixel buffer. Allow 100 ms from native readiness behind the cover, overlapping mpv load. On M4 Pro the first trial without this guard showed a visible fade in two of twelve switches. The guard is empirical and needs checking on other Macs. The 8 ms check timer runs only during replacement.
-- A failed probe keeps the existing clip. After a 3.5 s picture deadline a stalled native renderer with a live entry gets one mpv retry. A failed entry or terminal timeout releases the cover, stops playback and restores the empty window. Audio gating has its own 3 s timeout.
+- A failed probe keeps the existing clip. After a 3.5 s picture deadline a stalled native renderer with a live entry gets one mpv retry. A failed entry or terminal timeout releases the cover, stops playback and restores the empty window. Native handoff owns the deadline while waiting for the first picture. Gated mpv retry gets a fresh 3 s audio timeout. Stop that timer at restart and keep audio paused through reveal on both paths. Start the native clock at reveal. During the wait, Space changes the requested playback state.
+- After mpv restart, query the entry ID and both display dimensions together before GL redraw. Ignore superseded requests. Use the rotated crop size when the reported axes are exactly reversed.
 - Retest paused and playing, Fit and zoom, landscape and portrait, silent clips, fast repeated opens and a canceled or damaged file. Look for black flashes, old frames at the new size, color changes, stale pictures, clicks and sync on real clips. The separate window capture test samples the central area at up to 60 Hz and does not verify physical display refresh or sound.
 
 ## Playback limits in E8.2d
