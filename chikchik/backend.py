@@ -16,6 +16,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from . import early_probe
 from .video_backend import MAC_DIRECT_HEVC
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -376,14 +377,16 @@ def ffmpeg_has_filter(name: str) -> bool:
 
 
 def probe_media(path: Path) -> MediaInfo:
-    result = _run([
-        executable("ffprobe"),
-        "-v", "error",
-        "-show_format",
-        "-show_streams",
-        "-of", "json",
-        str(path),
-    ])
+    result = early_probe.take_media(path)
+    if result is None:
+        result = _run([
+            executable("ffprobe"),
+            "-v", "error",
+            "-show_format",
+            "-show_streams",
+            "-of", "json",
+            str(path),
+        ])
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "FFprobe could not open the file")
 
@@ -468,11 +471,13 @@ def probe_media(path: Path) -> MediaInfo:
 
 def probe_sequence(sequence: ImageSequence, fps: float = SEQUENCE_FPS) -> MediaInfo:
     """T36: size/pixel format from the first frame; length = frames / fps."""
-    result = _run([
-        executable("ffprobe"), "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,pix_fmt,codec_name", "-of", "json",
-        str(sequence.first_file),
-    ])
+    result = early_probe.take_image(sequence.first_file)
+    if result is None:
+        result = _run([
+            executable("ffprobe"), "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,pix_fmt,codec_name", "-of", "json",
+            str(sequence.first_file),
+        ])
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "FFprobe could not open the image")
     streams = json.loads(result.stdout).get("streams", [])
@@ -1145,7 +1150,9 @@ class Probe:
 
         try:
             if is_image(self.path):
-                sequence = find_sequence(self.path)        # E4 (T99): where seq time goes
+                raw_sequence = early_probe.take_sequence(self.path)
+                sequence = (ImageSequence(*raw_sequence) if raw_sequence is not None
+                            else find_sequence(self.path))  # E4 (T99): where seq time goes
                 self.sequence = sequence
                 startup_log.mark(f"probe thread: sequence listed, {len(sequence.files)} frames")
                 self._info = probe_sequence(sequence)
