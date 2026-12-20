@@ -49,6 +49,11 @@ class MacApplication(QApplication):
             return True
         return super().event(event)
 
+    def take_initial_file(self) -> Path | None:
+        if not self._pending_files:
+            self.processEvents()
+        return self._pending_files.pop(0) if self._pending_files else None
+
     def bind_player(self, window):
         self._player = window
         self._drain_files()
@@ -172,6 +177,12 @@ def main() -> int:
     startup_log.mark("QApplication created")
     startup_log.cpu("QApplication created")
 
+    # Cocoa can deliver the initial file on the next event pass. Let it
+    # start dispatching while there is no window to re-enter.
+    finder_launch = isinstance(app, MacApplication) and not paths
+    if finder_launch:
+        app.processEvents()
+
     from . import theme
 
     theme.load_fonts(app)
@@ -197,6 +208,18 @@ def main() -> int:
             "into the ffmpeg folder next to the program, or add it to PATH.",
         )
         return 1
+
+    if finder_launch:
+        # One more non-blocking pass after setup. Late arrivals still go
+        # through bind_player. Only the first file follows the CLI preload.
+        path = app.take_initial_file()
+        if path is not None:
+            from .backend import Probe
+
+            paths.append(str(path))
+            probe = Probe(path)
+            preload = probe.path
+            startup_log.mark("Finder: ffprobe thread started")
 
     try:
         from .main_window import MainWindow
