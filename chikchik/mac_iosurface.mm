@@ -607,6 +607,7 @@ extern "C" void chik_layer_init_timings(void *pointer, double *dlopenMs, double 
 extern "C" void chik_layer_detach(void *pointer)
 {
     auto *self = static_cast<Renderer *>(pointer);
+    self->startupCallback.store(nullptr, std::memory_order_release);
     {
         std::lock_guard lock(self->mutex);
         self->stopping = true;

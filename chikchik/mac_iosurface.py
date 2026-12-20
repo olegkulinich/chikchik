@@ -1,6 +1,7 @@
 """Qt bridge for the opt-in macOS IOSurface renderer."""
 import ctypes as ct
 import os
+import threading
 import time
 from contextlib import contextmanager
 
@@ -23,6 +24,8 @@ class IOSurface(QWidget):
         super().__init__(parent)
         self._native = None
         self._startup_frame_cb = None
+        self._startup_native = None
+        self._startup_lock = threading.Lock()
         self._resize_view_id = None
         self._scroll_monitor = None
         self._geometry_depth = 0
@@ -78,7 +81,7 @@ class IOSurface(QWidget):
                 f"IOSurface: worker init (dlopen {dlopen_ms.value:.2f} ms, "
                 f"CGL {cgl_ms.value:.2f} ms, mpv_ctx {mpv_ctx_ms.value:.2f} ms)"
             )
-        if hasattr(lib, "chik_layer_set_startup_callback"):
+        if hasattr(lib, "chik_layer_set_startup_callback") and not startup_log._finished:
             set_cb = lib.chik_layer_set_startup_callback
             set_cb.argtypes = (ct.c_void_p, _startup_frame_callback)
             set_cb.restype = None
@@ -91,14 +94,27 @@ class IOSurface(QWidget):
                         f"IOSurface: first non-black frame published (#{frame_id} {width}x{height})"
                     )
 
-            self._startup_frame_cb = on_frame
-            set_cb(self._native, on_frame)
+            native = self._native
+
+            def disable_probe():
+                with self._startup_lock:
+                    if self._startup_native == native:
+                        set_cb(native, _startup_frame_callback())
+                        self._startup_native = None
+
+            with self._startup_lock:
+                self._startup_frame_cb = on_frame
+                self._startup_native = native
+                set_cb(native, on_frame)
+            startup_log.on_finish(disable_probe)
 
     def close_layer(self):
         if self._native:
-            if self._startup_frame_cb is not None and hasattr(self._layer_lib, "chik_layer_set_startup_callback"):
-                self._layer_lib.chik_layer_set_startup_callback(self._native, _startup_frame_callback())
-                self._startup_frame_cb = None
+            with self._startup_lock:
+                native = self._startup_native
+                self._startup_native = None
+                if native is not None and hasattr(self._layer_lib, "chik_layer_set_startup_callback"):
+                    self._layer_lib.chik_layer_set_startup_callback(native, _startup_frame_callback())
             if self._scroll_monitor:
                 self._layer_lib.chik_layer_remove_scroll_monitor(self._scroll_monitor)
                 self._scroll_monitor = None
@@ -111,6 +127,7 @@ class IOSurface(QWidget):
                 self._resize_notice = None
             self._layer_lib.chik_layer_detach(self._native)
             self._native = None
+            self._startup_frame_cb = None
 
     def install_scroll_monitor(self, callback):
         if self._scroll_monitor:
