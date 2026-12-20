@@ -44,7 +44,10 @@ class MacApplication(QApplication):
 
     def event(self, event):
         if event.type() == QEvent.Type.FileOpen and event.file():
-            self._pending_files.append(Path(event.file()))
+            file_path = Path(event.file())
+            if startup_log.ENABLED:
+                startup_log.mark(f"Finder: FileOpen ({file_path.name})", once=True)
+            self._pending_files.append(file_path)
             self._drain_files()
             return True
         return super().event(event)
@@ -167,6 +170,7 @@ def main() -> int:
     if sys.platform == "darwin":
         from .mac_relative_drag import install
         install(app)
+        startup_log.mark("mac: relative_drag installed")
     app.setApplicationName("ChikChik")
     app.setOrganizationName("ChikChik")
     app.setApplicationVersion(VERSION)
@@ -182,10 +186,12 @@ def main() -> int:
     finder_launch = isinstance(app, MacApplication) and not paths
     if finder_launch:
         app.processEvents()
+        startup_log.mark("Finder: processEvents pass 1")
 
     from . import theme
 
     theme.load_fonts(app)
+    startup_log.mark("theme: fonts loaded")
     app.setStyleSheet(theme.stylesheet())
     # Keep the bundle ICNS in the Dock instead of replacing it with the Windows ICO.
     if sys.platform != "darwin" or not getattr(sys, "frozen", False):
@@ -213,6 +219,8 @@ def main() -> int:
         # One more non-blocking pass after setup. Late arrivals still go
         # through bind_player. Only the first file follows the CLI preload.
         path = app.take_initial_file()
+        if startup_log.ENABLED:
+            startup_log.mark(f"Finder: take_initial_file ({'hit' if path is not None else 'none'})")
         if path is not None:
             from .backend import Probe
 

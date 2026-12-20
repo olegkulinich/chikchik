@@ -5,6 +5,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -17,6 +18,7 @@
 using ResizeCallback = void (*)(double, double, double *, double *);
 using ResizeNotice = void (*)();
 using ScrollCallback = bool (*)(double, double, double, double, int, bool);
+using StartupFrameCallback = void (*)(uint32_t, int, int, bool);
 
 enum class ScrollPhase { Wheel, Begin, Update, End, Momentum };
 
@@ -204,6 +206,10 @@ struct Renderer {
     bool transitioning = false;
     bool initialized = false;
     int status = MPV_ERROR_VO_INIT_FAILED;
+    double dlopenMs = 0.0;
+    double cglMs = 0.0;
+    double mpvCtxMs = 0.0;
+    std::atomic<StartupFrameCallback> startupCallback{nullptr};
     std::thread worker;
 
     explicit Renderer(bool counters) : counters(counters) {}
@@ -236,7 +242,9 @@ struct Renderer {
     void run(mpv_handle *player)
     {
         @autoreleasepool {
+            const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             void *gl = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_NOW);
+            const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             CGLPixelFormatAttribute attrs[] = {
                 kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
                 kCGLPFAAccelerated, (CGLPixelFormatAttribute)0
@@ -250,10 +258,13 @@ struct Renderer {
             }
             mpv_render_context *renderer = nullptr;
             int result = MPV_ERROR_VO_INIT_FAILED;
+            uint64_t t2 = t1;
+            uint64_t t3 = t1;
             if (context && gl && CGLSetCurrentContext(context) == kCGLNoError) {
                 GLint interval = 1;
                 CGLError error = CGLSetParameter(context, kCGLCPSwapInterval, &interval);
                 if (counters) fprintf(stderr, "iosurface.swap_interval %d %d\n", interval, error);
+                t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 mpv_opengl_init_params init = {glSymbol, gl};
                 mpv_render_param params[] = {
                     {MPV_RENDER_PARAM_API_TYPE, (void *)MPV_RENDER_API_TYPE_OPENGL},
@@ -261,10 +272,14 @@ struct Renderer {
                     {MPV_RENDER_PARAM_INVALID, nullptr}
                 };
                 result = mpv_render_context_create(&renderer, player, params);
+                t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 if (renderer) mpv_render_context_set_update_callback(renderer, updated, this);
             }
             {
                 std::lock_guard lock(mutex);
+                dlopenMs = (t1 - t0) / 1e6;
+                cglMs = (t2 - t1) / 1e6;
+                mpvCtxMs = (t3 - t2) / 1e6;
                 status = result;
                 initialized = true;
                 ready.notify_all();
@@ -372,6 +387,30 @@ struct Renderer {
                 if (counters)
                     fprintf(stderr, "iosurface.frame %llu %u %u %dx%d\n",
                             clock_gettime_nsec_np(CLOCK_UPTIME_RAW), id, gen, width, height);
+                if (StartupFrameCallback cb = startupCallback.load(std::memory_order_acquire)) {
+                    bool nonBlack = false;
+                    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                        const uint8_t *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surface));
+                        const size_t stride = IOSurfaceGetBytesPerRow(surface);
+                        if (base && stride >= static_cast<size_t>(width) * 4) {
+                            for (int gy = 1; gy <= 5 && !nonBlack; ++gy) {
+                                const int sy = std::min(height - 1, height * gy / 6);
+                                const uint32_t *row = reinterpret_cast<const uint32_t *>(base + sy * stride);
+                                for (int gx = 1; gx <= 5; ++gx) {
+                                    const int sx = std::min(width - 1, width * gx / 6);
+                                    if ((row[sx] & 0x00FFFFFFu) != 0) {
+                                        nonBlack = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+                    }
+                    if (nonBlack)
+                        startupCallback.store(nullptr, std::memory_order_release);
+                    cb(id, width, height, nonBlack);
+                }
             }
         } else {
             fprintf(stderr, "iosurface.render_error %s\n", mpv_error_string(status));
@@ -549,6 +588,20 @@ extern "C" void chik_layer_fit_crop(void *pointer, double canvasHeight, double s
     [CATransaction commit];
     CGPathRelease(outline);
     CGPathRelease(fill);
+}
+
+extern "C" void chik_layer_set_startup_callback(void *pointer, StartupFrameCallback callback)
+{
+    auto &self = *static_cast<Renderer *>(pointer);
+    self.startupCallback.store(callback, std::memory_order_release);
+}
+
+extern "C" void chik_layer_init_timings(void *pointer, double *dlopenMs, double *cglMs, double *mpvCtxMs)
+{
+    auto &self = *static_cast<Renderer *>(pointer);
+    if (dlopenMs) *dlopenMs = self.dlopenMs;
+    if (cglMs) *cglMs = self.cglMs;
+    if (mpvCtxMs) *mpvCtxMs = self.mpvCtxMs;
 }
 
 extern "C" void chik_layer_detach(void *pointer)

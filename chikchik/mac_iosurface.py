@@ -9,17 +9,20 @@ from PySide6.QtGui import QCursor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
 from . import mac_fs_trace as trace
+from . import startup_log
 
 _double_pointer = ct.POINTER(ct.c_double)
 _resize_callback = ct.CFUNCTYPE(None, ct.c_double, ct.c_double, _double_pointer, _double_pointer)
 _resize_notice = ct.CFUNCTYPE(None)
 _scroll_callback = ct.CFUNCTYPE(ct.c_bool, *([ct.c_double] * 4), ct.c_int, ct.c_bool)
+_startup_frame_callback = ct.CFUNCTYPE(None, ct.c_uint32, ct.c_int, ct.c_int, ct.c_bool)
 
 
 class IOSurface(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._native = None
+        self._startup_frame_cb = None
         self._resize_view_id = None
         self._scroll_monitor = None
         self._geometry_depth = 0
@@ -37,6 +40,7 @@ class IOSurface(QWidget):
         if not library:
             raise RuntimeError("Set QTC_MAC_IOSURFACE_LIB to the built render.dylib")
         lib = ct.CDLL(library)
+        startup_log.mark("IOSurface: render dylib loaded")
         signatures = {
             "attach": (ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_bool, ct.POINTER(ct.c_int)),
             "begin": (None, ct.c_void_p, ct.c_bool),
@@ -51,15 +55,50 @@ class IOSurface(QWidget):
         for name, (result, *args) in signatures.items():
             function = getattr(lib, f"chik_layer_{name}")
             function.restype, function.argtypes = result, args
+        view_id = int(self.winId())
+        startup_log.mark("IOSurface: winId ready")
         status = ct.c_int()
-        self._native = lib.chik_layer_attach(int(self.winId()), player.handle,
+        self._native = lib.chik_layer_attach(view_id, player.handle,
                                              trace.TRACE, ct.byref(status))
         if not self._native:
             raise RuntimeError(f"IOSurface render context failed ({status.value})")
         self._layer_lib = lib
+        startup_log.mark("IOSurface: layer attached")
+        if startup_log.ENABLED:
+            self._install_startup_probes(lib)
+
+    def _install_startup_probes(self, lib):
+        if hasattr(lib, "chik_layer_init_timings"):
+            timings = lib.chik_layer_init_timings
+            timings.argtypes = (ct.c_void_p, _double_pointer, _double_pointer, _double_pointer)
+            timings.restype = None
+            dlopen_ms, cgl_ms, mpv_ctx_ms = ct.c_double(), ct.c_double(), ct.c_double()
+            timings(self._native, ct.byref(dlopen_ms), ct.byref(cgl_ms), ct.byref(mpv_ctx_ms))
+            startup_log.mark(
+                f"IOSurface: worker init (dlopen {dlopen_ms.value:.2f} ms, "
+                f"CGL {cgl_ms.value:.2f} ms, mpv_ctx {mpv_ctx_ms.value:.2f} ms)"
+            )
+        if hasattr(lib, "chik_layer_set_startup_callback"):
+            set_cb = lib.chik_layer_set_startup_callback
+            set_cb.argtypes = (ct.c_void_p, _startup_frame_callback)
+            set_cb.restype = None
+
+            @_startup_frame_callback
+            def on_frame(frame_id, width, height, non_black):
+                startup_log.mark(f"IOSurface: first frame published ({width}x{height})", once=True)
+                if non_black:
+                    startup_log.finish(
+                        f"IOSurface: first non-black frame published (#{frame_id} {width}x{height})"
+                    )
+
+            self._startup_frame_cb = on_frame
+            set_cb(self._native, on_frame)
 
     def close_layer(self):
         if self._native:
+            if self._startup_frame_cb is not None and hasattr(self._layer_lib, "chik_layer_set_startup_callback"):
+                self._layer_lib.chik_layer_set_startup_callback(self._native, _startup_frame_callback())
+                self._startup_frame_cb = None
             if self._scroll_monitor:
                 self._layer_lib.chik_layer_remove_scroll_monitor(self._scroll_monitor)
                 self._scroll_monitor = None
@@ -128,6 +167,8 @@ class IOSurface(QWidget):
             self.paint_layer_crop()
         finally:
             trace.mark("iosurface.geometry", key)
+            if startup_log.ENABLED and key[4]:
+                startup_log.mark(f"IOSurface: first geometry synced ({round(key[2])}x{round(key[3])})", once=True)
             self._layer_lib.chik_layer_geometry(self._native, *key[:5])
             self._geometry_key = key
 
