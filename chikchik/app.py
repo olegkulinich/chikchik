@@ -149,7 +149,10 @@ def main() -> int:
 
     if startup_log.TRACE:
         install_qt_trace()
-    if not USE_D3D11:
+    if USE_D3D11:
+        if os.environ.get("QTC_NO_NATIVE_SIBLINGS", "").strip() != "0":
+            QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
+    else:
         fmt = QSurfaceFormat.defaultFormat()
         fmt.setSwapInterval(1)
         QSurfaceFormat.setDefaultFormat(fmt)
