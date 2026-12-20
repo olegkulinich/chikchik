@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QLocale, QMimeData, QObject, QPoint, QPointF, QProcess,
                             QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation)
@@ -103,7 +104,6 @@ from .backend import (
 )
 from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_ALIASES, MENU_SHORTCUTS, SCALE_HOTKEYS, SCALE_PRESETS, Config,
                     display_key)
-from .popovers import HotkeysPopover, SettingsPopover
 from .updates import UpdateChecker
 from .video_view import VideoView
 from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
@@ -121,6 +121,9 @@ from .widgets import (
     key_tip,
     mac_physical_key,
 )
+
+if TYPE_CHECKING:
+    from .popovers import HotkeysPopover, SettingsPopover
 
 VIDEO_FILTER = ("Video or frame (*.mp4 *.mkv *.mov *.m4v *.avi *.webm *.mts *.ts *.png *.jpg *.jpeg)"
                 ";;All files (*)")
@@ -1337,6 +1340,8 @@ class MainWindow(QMainWindow):
     @property
     def settings_popover(self) -> SettingsPopover:
         if self._settings_popover is None:
+            from .popovers import SettingsPopover
+
             self._settings_popover = SettingsPopover(self.config, self.updates, self)
         return self._settings_popover
 
@@ -1355,6 +1360,8 @@ class MainWindow(QMainWindow):
     @property
     def hotkeys_popover(self) -> HotkeysPopover:
         if self._hotkeys_popover is None:
+            from .popovers import HotkeysPopover
+
             self._hotkeys_popover = HotkeysPopover(self.config, self)
         return self._hotkeys_popover
 

@@ -143,13 +143,37 @@ def asset_path(source_path: str, bundled_path: str | None = None) -> Path:
     return Path(__file__).resolve().parent.parent / "assets" / source_path
 
 
+_ICON_APP: QApplication | None = None
+_APP_ICON: QIcon | None = None
+_V2_ICONS: dict[tuple[str, bool], QIcon] = {}
+
+
+def _icon_cache_ready() -> bool:
+    global _ICON_APP, _APP_ICON
+    app = QApplication.instance()
+    if app is None:
+        return False
+    if app is not _ICON_APP:
+        _ICON_APP = app
+        _APP_ICON = None
+        _V2_ICONS.clear()
+    return True
+
+
 def v2_icon(name: str, *, checkable: bool = False) -> QIcon:
+    key = (name, checkable)
+    cache = _icon_cache_ready()
+    if cache and key in _V2_ICONS:
+        return QIcon(_V2_ICONS[key])
     icon = QIcon(str(asset_path(f"icons/v2/{name}.svg")))
     if checkable:
         icon.addFile(str(asset_path(f"icons/v2/{name}-active.svg")),
                      mode=QIcon.Mode.Normal, state=QIcon.State.On)
         icon.addFile(str(asset_path(f"icons/v2/{name}.svg")),
                      mode=QIcon.Mode.Disabled, state=QIcon.State.On)
+    if cache:
+        _V2_ICONS[key] = icon
+        return QIcon(icon)
     return icon
 
 
@@ -170,12 +194,22 @@ def load_fonts(app: QApplication) -> None:
 
 def app_icon() -> QIcon:
     """Load the Fluent Emoji 3D app icon, with a glyph fallback."""
+    global _APP_ICON
+    cache = _icon_cache_ready()
+    if cache and _APP_ICON is not None:
+        return QIcon(_APP_ICON)
     path = asset_path("icons/icon.ico", "icon.ico")
+    icon: QIcon | None = None
     if path.exists():
-        icon = QIcon(str(path))
-        if not icon.isNull():
-            return icon
-    return emoji_icon("✌️")
+        candidate = QIcon(str(path))
+        if not candidate.isNull():
+            icon = candidate
+    if icon is None:
+        icon = emoji_icon("✌️")
+    if cache:
+        _APP_ICON = icon
+        return QIcon(icon)
+    return icon
 
 
 def emoji_icon(emoji: str, size: int = 256) -> QIcon:
