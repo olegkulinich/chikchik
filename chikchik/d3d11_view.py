@@ -146,8 +146,9 @@ class D3D11Surface(QWidget):
                 self.composition = CompositionTarget(hwnd)
             except OSError as exc:
                 startup_log.mark(f"DirectComposition unavailable: {exc}")
+        self.owner = self.window()
         self.output_options = dict(vo="gpu-next", gpu_context="d3d11")
-        self._output_size = self._physical_size()
+        self._output_size = self._initial_output_size()
         if self.composition is not None:
             # A composition visual keeps the old buffer at its native size
             # while mpv draws a new one. A window swap chain can stretch it.
@@ -165,7 +166,6 @@ class D3D11Surface(QWidget):
         self._pill_warmup = QTimer(self, singleShot=True, interval=120)
         self._pill_warmup.timeout.connect(self._warm_pill_render)
         self.controls = []
-        self.owner = self.window()
         self._resize_sync = QTimer(self, singleShot=True)
         self._resize_sync.timeout.connect(self.sync_surface)
         self.owner.installEventFilter(self)
@@ -743,6 +743,33 @@ class D3D11Surface(QWidget):
         target = QRect(QPoint(), size)
         target.moveCenter(self.rect().center())
         painter.drawImage(target, self._replacement_image)
+
+    def _initial_output_size(self) -> str:
+        """Seed mpv's initial composition size from saved geometry instead of Qt's 100x30 default."""
+        if os.environ.get("QTC_D3D11_INIT_SIZE", "").strip() == "0":
+            return self._physical_size()
+        owner = self.owner
+        config = getattr(owner, "config", None)
+        if config is None:
+            return self._physical_size()
+        probe = QWidget()
+        probe.resize(1100, 720)
+        saved = config.geometry()
+        restored = saved is not None and probe.restoreGeometry(saved)
+        if restored and (probe.windowState() & Qt.WindowFullScreen):
+            probe.setWindowState(probe.windowState() & ~Qt.WindowFullScreen)
+        screen = (QApplication.screenAt(probe.geometry().center())
+                  or probe.screen() or QApplication.primaryScreen())
+        dpr = screen.devicePixelRatio() if screen is not None else self.devicePixelRatioF()
+        if restored and (probe.windowState() & Qt.WindowMaximized) and screen is not None:
+            avail = screen.availableGeometry()
+            width, height = avail.width(), avail.height()
+        else:
+            width, height = probe.width(), probe.height()
+        # Windows V2 chrome is 32 px title bar + 37 px transport bar in both Normal and Hide UI.
+        chrome_h = 69 if getattr(owner, "_v2_layout", True) else 96
+        height = max(1, height - chrome_h)
+        return f"{max(1, round(width * dpr))}x{max(1, round(height * dpr))}"
 
     def _physical_size(self):
         dpr = self.devicePixelRatioF()

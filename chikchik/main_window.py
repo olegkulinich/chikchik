@@ -1376,7 +1376,7 @@ class MainWindow(QMainWindow):
             self.video.empty_background = theme.V2_EMPTY
             self._empty_open_button = QPushButton(self.video)
             self._empty_open_button.setObjectName("EmptyOpen")
-            self._empty_open_button.setIcon(theme.emoji_icon("✌️"))
+            self._empty_open_button.setIcon(self.windowIcon())
             self._empty_open_button.setFixedSize(40, 40)
             self._empty_open_button.setIconSize(QSize(24, 24))
             self._empty_open_button.setAccessibleName("Open Video")
