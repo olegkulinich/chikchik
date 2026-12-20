@@ -1383,7 +1383,7 @@ class MainWindow(QMainWindow):
             self.video.empty_background = theme.V2_EMPTY
             self._empty_open_button = QPushButton(self.video)
             self._empty_open_button.setObjectName("EmptyOpen")
-            self._empty_open_button.setIcon(theme.emoji_icon("✌️"))
+            self._empty_open_button.setIcon(self.windowIcon())
             self._empty_open_button.setFixedSize(40, 40)
             self._empty_open_button.setIconSize(QSize(24, 24))
             self._empty_open_button.setAccessibleName("Open Video")
@@ -2086,12 +2086,12 @@ class MainWindow(QMainWindow):
         # T65: Esc only leaves fullscreen (fields / Settings / Hotkeys handle their own Esc);
         # skipped if the user gave Esc to an action
         if not any(QKeySequence(k) == QKeySequence(ESC_KEY[1])
-                   for k in self.config.hotkeys().values() if k):
+                   for k in hotkeys.values() if k):
             shortcut = QShortcut(QKeySequence(ESC_KEY[1]), self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.activated.connect(self._escape)
             self._shortcuts.append(shortcut)
-        self._update_tooltips()
+        self._update_tooltips(hotkeys)
 
     def _minimize_window(self) -> None:
         if not self._fullscreen:
@@ -2115,10 +2115,12 @@ class MainWindow(QMainWindow):
             "trim_button": ("Trim", "trim", "Export only the In-Out range\n(off: the whole file)"),
             "crop_button": ("Crop", "crop", "Drag on the video\nto draw a new frame")}   # even lines
 
-    def _update_tooltips(self) -> None:
+    def _update_tooltips(self, hotkeys: dict[str, str] | None = None) -> None:
         """Show the current shortcuts and the clock's alternate display mode."""
+        keys = self.config.hotkeys() if hotkeys is None else hotkeys
         for name, (text, action_id, note) in self.TIPS.items():
-            getattr(self, name).setToolTip(key_tip(text, self._key_text(action_id), note))
+            key = keys[action_id]
+            getattr(self, name).setToolTip(key_tip(text, display_key(key) if key else "", note))
         other = "Timecode" if self._frames_mode() else "Frames"
         clock_hint = (f"Click clock — {other}\nDrag clock to scrub" if self.time_field.clickable_prefix
                       else f"Ctrl+Click — {other}")
