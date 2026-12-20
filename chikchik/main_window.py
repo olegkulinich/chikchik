@@ -1250,6 +1250,8 @@ class MainWindow(QMainWindow):
         self._window_dragging = False
         self._mac_fullscreen_drag = False
         self._drag_offset: QPoint | None = None
+        self._drag_restore_pos: QPoint | None = None
+        self._drag_restore_change = None
 
         self._build_ui()
         startup_log.mark("MainWindow: _build_ui done")
@@ -1946,7 +1948,8 @@ class MainWindow(QMainWindow):
             event.accept()
             return True
         if kind == QEvent.Type.UngrabMouse and obj is self \
-                and self._window_drag_button == Qt.MouseButton.LeftButton \
+                and (self._window_drag_button == Qt.MouseButton.LeftButton
+                     or (USE_D3D11 and self._window_drag_button is not None)) \
                 and not (self._mac_fullscreen_drag and self._mac_drag_button_down()):
             self._finish_window_drag()
         if in_window and kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
@@ -4422,6 +4425,8 @@ class MainWindow(QMainWindow):
         if kind == QEvent.Type.MouseButtonRelease and event.button() == button:
             if self._mac_fullscreen_drag and self._mac_drag_button_down():
                 return True
+            if self._pending_drag_restore():
+                self._drag_restore_pos = event.globalPosition().toPoint()
             press, dragging = self._window_drag_press, self._window_dragging
             self._finish_window_drag()
             if button == right and not dragging:
@@ -4448,20 +4453,30 @@ class MainWindow(QMainWindow):
                 return
             if self._mac_fs_pending is not None:
                 return
+            was_fullscreen = self._fullscreen
             self._mac_fullscreen_drag = self._mac_fullscreen_observer is not None and self._fullscreen
             self._window_dragging = True
-            self._start_window_drag(self._window_drag_press)
+            self._start_window_drag(self._window_drag_press, pos)
             # Restoring AppKit chrome can dispatch a release or cancel synchronously.
             if self._window_drag_button != button:
                 return
-            if button == Qt.MouseButton.LeftButton:
-                # Restoring the window hides the strip that received the press.
+            if button == Qt.MouseButton.LeftButton or (was_fullscreen and USE_D3D11):
+                # Restoring the window can hide the hover bar that received the press.
                 self.grabMouse()
         self._move_dragged_window(pos)
 
     def _mac_drag_button_down(self) -> bool:
         return self._mac_fullscreen_observer.drag_button_down(
             self._window_drag_button == Qt.MouseButton.RightButton)
+
+    def _pending_drag_restore(self) -> bool:
+        if self._drag_restore_pos is None:
+            return False
+        if not (USE_D3D11 and self.video._fullscreen_change is self._drag_restore_change):
+            self._drag_restore_pos = None
+            self._drag_restore_change = None
+            return False
+        return True
 
     def _finish_window_drag(self) -> None:
         left = self._window_drag_button == Qt.MouseButton.LeftButton
@@ -4471,23 +4486,51 @@ class MainWindow(QMainWindow):
         self._drag_offset = None
         if left:
             self._press_origin = ""
-            if QWidget.mouseGrabber() is self:
-                self.releaseMouse()
+        if (left or USE_D3D11) and QWidget.mouseGrabber() is self:
+            self.releaseMouse()
 
     def _move_dragged_window(self, pos: QPoint) -> None:
+        if self._pending_drag_restore():
+            self._drag_restore_pos = QPoint(pos)
+            return
         if self._drag_offset is not None and self._mac_fs_pending is None:
             target = pos - self._drag_offset
             if target != self.pos():
                 self.move(target)
 
-    def _start_window_drag(self, press: QPoint) -> None:
+    def _start_window_drag(self, press: QPoint, current: QPoint | None = None) -> None:
         self._raise_pinned_window()
+        self._drag_restore_pos = None
+        self._drag_restore_change = None
         frame = self.frameGeometry()
         rel_x = (press.x() - frame.x()) / max(1, frame.width())
         offset_y = press.y() - frame.y()
         if self._fullscreen or self.isMaximized():
             # like dragging a maximized window's title bar: keep the cursor at the same
             # relative spot of the restored window
+            if self._fullscreen and self._clip_hide_ui and USE_D3D11:
+                def restore_and_anchor() -> None:
+                    anchor = self._drag_restore_pos or current or press
+                    self._drag_restore_pos = None
+                    self._drag_restore_change = None
+                    self._leave_fullscreen(restore_maximized=False)
+                    normal = self.normalGeometry()
+                    clamped_y = min(offset_y, max(0, normal.height() - 40))
+                    drag_offset = QPoint(round(rel_x * normal.width()), clamped_y)
+                    if self._window_dragging:
+                        self._drag_offset = drag_offset
+                    self.move(anchor - drag_offset)
+
+                if self.video._fullscreen_change is not None:
+                    self.video.finish_fullscreen_transition()
+                self._drag_restore_pos = QPoint(current or press)
+                self._drag_restore_change = restore_and_anchor
+                if self.video.transition_fullscreen(restore_and_anchor):
+                    return
+                self._drag_restore_pos = None
+                self._drag_restore_change = None
+                restore_and_anchor()
+                return
             if self._fullscreen:
                 if USE_D3D11:
                     self.video.finish_fullscreen_transition()
