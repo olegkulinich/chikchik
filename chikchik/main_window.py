@@ -106,7 +106,7 @@ from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_ALIASES, MENU_SHORTCUTS, SCAL
                     display_key)
 from .updates import UpdateChecker
 from .video_view import VideoView
-from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
+from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
 from .widgets import (
     FieldGroup,
     _FieldEdit,
@@ -1405,7 +1405,7 @@ class MainWindow(QMainWindow):
                 if info is None:
                     if sequence:                 # T96: a sequence is always intra-only
                         return intra_threads_option()
-                    if MAC_DIRECT_HEVC:          # Wait for the codec before choosing the decoder.
+                    if MAC_DIRECT_HEVC or MAC_DIRECT_PRORES:          # Wait for the codec before choosing the decoder.
                         return None
                 return decoder_options(info)
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QCursor, QOpenGLContext, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication
-from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
+from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
 
 if USE_D3D11:
     from .d3d11_view import D3D11Surface as VideoSurface
@@ -91,7 +91,7 @@ class VideoView(VideoSurface):
             # E4 build 2: no GPU interop — the -copy decoders hand frames back to the CPU, and
             # loading the interops (d3d11va, dxva2, cuda, vulkan…) cost ~65 ms of the render
             # context (bench 2026-11-15: window −70 ms, first frame −80 ms).
-            gpu_hwdec_interop="auto" if MAC_DIRECT_HEVC else "no",
+            gpu_hwdec_interop="auto" if (MAC_DIRECT_HEVC or MAC_DIRECT_PRORES) else "no",
             osc=False,
             input_default_bindings=False,
             input_vo_keyboard=False,

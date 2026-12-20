@@ -17,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from . import early_probe
-from .video_backend import MAC_DIRECT_HEVC
+from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1087,6 +1087,8 @@ def hwdec_for(info: MediaInfo | None, env=os.environ, cpus: int | None = None) -
         return None
     if (MAC_DIRECT_HEVC and info.codec == "hevc" and info.width >= 3840
             and info.pix_fmt in ("yuv420p", "yuv420p10le", "nv12", "p010le")):
+        return "videotoolbox"
+    if MAC_DIRECT_PRORES and info.prores:
         return "videotoolbox"
     if (cpus or os.cpu_count() or 1) < 4:               # weak CPU: keep the GPU decoding
         return "auto-copy"
