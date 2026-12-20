@@ -178,25 +178,45 @@ class Config(QObject):
         return self.get("speed")
 
     # --- hotkeys
+    def _stored_hotkeys(self) -> dict[str, str]:
+        self._store.beginGroup("hotkeys")
+        try:
+            stored: dict[str, str] = {}
+            for key in self._store.childKeys():
+                value = self._store.value(key)
+                if value is not None:
+                    stored[key] = str(value)
+            return stored
+        finally:
+            self._store.endGroup()
+
+    @staticmethod
+    def _resolve_hotkeys(stored: dict[str, str]) -> dict[str, str]:
+        # T65 (B2): a key the user gave to another action stays theirs — a new default
+        # that lands on it stays empty (assign it in Hotkeys if wanted).
+        claimed = [
+            QKeySequence(stored[action.id])
+            for action in HOTKEY_ACTIONS
+            if stored.get(action.id)
+        ]
+        resolved: dict[str, str] = {}
+        for action in HOTKEY_ACTIONS:
+            if action.id in stored:
+                resolved[action.id] = stored[action.id]
+            elif action.default and claimed and QKeySequence(action.default) in claimed:
+                resolved[action.id] = ""
+            else:
+                resolved[action.id] = action.default
+        return resolved
+
     def hotkey(self, action_id: str) -> str:
         stored = self._store.value(f"hotkeys/{action_id}")
         if stored is not None:
             return str(stored)
-        default = next(a.default for a in HOTKEY_ACTIONS if a.id == action_id)
-        # T65 (B2): a key the user gave to another action stays theirs — a new default
-        # that lands on it stays empty (assign it in Hotkeys if wanted).
-        if default:
-            wanted = QKeySequence(default)
-            for action in HOTKEY_ACTIONS:
-                if action.id == action_id:
-                    continue
-                other = self._store.value(f"hotkeys/{action.id}")
-                if other is not None and other and QKeySequence(str(other)) == wanted:
-                    return ""
-        return default
+        return self.hotkeys()[action_id]
 
     def hotkeys(self) -> dict[str, str]:
-        return {a.id: self.hotkey(a.id) for a in HOTKEY_ACTIONS}
+        return self._resolve_hotkeys(self._stored_hotkeys())
 
     def set_hotkey(self, action_id: str, portable: str) -> None:
         self._store.setValue(f"hotkeys/{action_id}", portable)
@@ -211,8 +231,9 @@ class Config(QObject):
         if not portable:
             return ""
         wanted = QKeySequence(portable)
+        current = self.hotkeys()
         for action in HOTKEY_ACTIONS:
-            if action.id != exclude and QKeySequence(self.hotkey(action.id)) == wanted:
+            if action.id != exclude and current[action.id] and QKeySequence(current[action.id]) == wanted:
                 return action.title
         for title, key in (*MENU_SHORTCUTS.values(), ESC_KEY):
             if QKeySequence(key) == wanted:
