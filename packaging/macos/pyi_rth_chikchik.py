@@ -23,3 +23,8 @@ try:
     import mpv
 finally:
     ctypes.util.find_library = system_find_library
+
+if os.environ.get("QTC_MAC_WARM", "").strip().lower() not in ("", "0", "off", "none"):
+    from chikchik import mac_warm
+
+    mac_warm.start()

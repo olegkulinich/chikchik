@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from . import gl_warm  # noqa: I001 — E2 (A): before PySide6, so the warm-up overlaps the imports
+from . import mac_warm
 from .video_backend import USE_D3D11, USE_IOSURFACE
 
 # E4: desktop OpenGL straight away — skips Qt's GPU blacklist probe (bench: native window
@@ -17,6 +18,7 @@ from .video_backend import USE_D3D11, USE_IOSURFACE
 os.environ.setdefault("QT_OPENGL", "desktop")
 
 gl_warm.start()
+mac_warm.start()
 if startup_log.ENABLED:          # which hidden switches this run had (bench variants)
     _switches = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items())
                          if (k.startswith("QTC_") and k != "QTC_STARTUP_LOG")
@@ -253,7 +255,10 @@ def main() -> int:
             startup_log.mark(f"window uncloaked ({source})")
             gl_warm.release()
             if not paths:
+                mac_warm.release()
                 startup_log.finish("done: no file")
+            elif sys.platform == "darwin":
+                QTimer.singleShot(1500, mac_warm.release)
 
     def uncloak_timer() -> None:
         if not uncloaked:
@@ -303,6 +308,7 @@ def main() -> int:
         return app.exec()
     finally:
         gl_warm.release()
+        mac_warm.release()
         if USE_D3D11:
             import shiboken6
             player = window.video.player
