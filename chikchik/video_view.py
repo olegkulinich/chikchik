@@ -76,6 +76,8 @@ class VideoView(VideoSurface):
         self._last_press_scrubbed = False
         self._changing_canvas = False
         self.frame_duration_s: float | None = None   # for frame-accurate seeks
+        if USE_IOSURFACE:
+            self.prepare_layer()
         import mpv  # imported late so app.py can prepare the DLL path first
 
         self.setMinimumSize(320, 180)
@@ -142,11 +144,18 @@ class VideoView(VideoSurface):
             self.player = mpv.MPV(**trace, **options)
         except Exception as exc:     # a typo in QTC_MPV_OPTS must not stop the app
             if not extra and "gpu_hwdec_interop" not in options:
+                if USE_IOSURFACE:
+                    self.close_layer()
                 raise
             startup_log.mark(f"mpv options rejected ({exc.__class__.__name__}), extras dropped")
             for name in [*extra, "gpu_hwdec_interop"]:    # E4: an older libmpv may not know it
                 options.pop(name, None)
-            self.player = mpv.MPV(**trace, **options)
+            try:
+                self.player = mpv.MPV(**trace, **options)
+            except Exception:
+                if USE_IOSURFACE:
+                    self.close_layer()
+                raise
         startup_log.mark("mpv core created")
         self._mpv = mpv
         self._playing_entry = None
@@ -240,8 +249,9 @@ class VideoView(VideoSurface):
 
         if USE_IOSURFACE:
             try:
-                self.attach_layer(self.player)
+                self.bind_layer(self.player)
             except Exception:
+                self.close_layer()
                 self.player.terminate()
                 raise
 
@@ -857,19 +867,28 @@ class VideoView(VideoSurface):
 
     def _send_preload(self) -> None:
         if self._preload_waiting and self._preload_url is not None:
-            self._preload_waiting = False
             target = self._preload_url()
             if target is None:
                 startup_log.mark("preload: url not ready, given up")
+                self._preload_waiting = False
                 return
             decoder = self._decoder()
             if decoder is None:
+                if not (USE_IOSURFACE and self._m4):
+                    self._preload_waiting = False
                 return
+            self._preload_waiting = False
             self._preloaded = target
             startup_log.mark("mpv: loadfile sent (preload)", once=True)
             self._loadfile(target, decoder)
 
+    def retry_preload(self) -> None:
+        if self._preload_waiting and self._preload_url is not None:
+            self._send_preload()
+
     def cancel_preload(self) -> None:
+        if USE_IOSURFACE and not self.has_video:
+            self.seed_layer_geometry(None)
         if self._preloaded is not None:
             sent = not self._preload_waiting
             self._preloaded = None

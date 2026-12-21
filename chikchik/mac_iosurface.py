@@ -20,6 +20,9 @@ class IOSurface(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._native = None
+        self._layer_lib = None
+        self._view_attached = False
+        self._m4 = os.environ.get("QTC_MAC_M4", "").strip() != "0"
         self._resize_view_id = None
         self._scroll_monitor = None
         self._geometry_depth = 0
@@ -32,7 +35,9 @@ class IOSurface(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
 
-    def attach_layer(self, player):
+    def _load_layer_lib(self):
+        if self._layer_lib is not None:
+            return self._layer_lib
         library = os.environ.get("QTC_MAC_IOSURFACE_LIB")
         if not library:
             raise RuntimeError("Set QTC_MAC_IOSURFACE_LIB to the built render.dylib")
@@ -51,12 +56,73 @@ class IOSurface(QWidget):
         for name, (result, *args) in signatures.items():
             function = getattr(lib, f"chik_layer_{name}")
             function.restype, function.argtypes = result, args
+        for name, (result, *args) in {
+            "prepare": (ct.c_void_p, ct.c_bool),
+            "bind_player": (ct.c_bool, ct.c_void_p, ct.c_void_p, ct.POINTER(ct.c_int)),
+            "attach_view": (None, ct.c_void_p, ct.c_void_p),
+            "seed_geometry": (None, ct.c_void_p, ct.c_int, ct.c_int),
+        }.items():
+            if hasattr(lib, f"chik_layer_{name}"):
+                function = getattr(lib, f"chik_layer_{name}")
+                function.restype, function.argtypes = result, args
+        self._layer_lib = lib
+        return lib
+
+    def prepare_layer(self):
+        if not self._m4:
+            return
+        lib = self._load_layer_lib()
+        if hasattr(lib, "chik_layer_prepare"):
+            self._native = lib.chik_layer_prepare(trace.TRACE)
+
+    def bind_layer(self, player):
+        lib = self._load_layer_lib()
+        if self._m4 and self._native and hasattr(lib, "chik_layer_bind_player"):
+            status = ct.c_int()
+            if not lib.chik_layer_bind_player(self._native, player.handle, ct.byref(status)):
+                lib.chik_layer_detach(self._native)
+                self._native = None
+                raise RuntimeError(f"IOSurface render context failed ({status.value})")
+            return
+        self.attach_layer(player)
+
+    def attach_view(self):
+        if not self._native or self._view_attached:
+            return
+        if hasattr(self._layer_lib, "chik_layer_attach_view"):
+            self._layer_lib.chik_layer_attach_view(self._native, int(self.winId()))
+            self._view_attached = True
+
+    def seed_layer_geometry(self, frame_size):
+        if not self._m4 or not self._native or self.has_video:
+            return
+        if not hasattr(self._layer_lib, "chik_layer_seed_geometry"):
+            return
+        if frame_size is None:
+            self._layer_lib.chik_layer_seed_geometry(self._native, 0, 0)
+            return
+        fw, fh = frame_size
+        vw, vh = self.width(), self.height()
+        if fw <= 0 or fh <= 0 or vw <= 0 or vh <= 0:
+            return
+        scale = min(vw / fw, vh / fh)
+        dpr = self.devicePixelRatioF()
+        self._layer_lib.chik_layer_seed_geometry(
+            self._native, max(1, round(fw * scale * dpr)), max(1, round(fh * scale * dpr)))
+
+    def showEvent(self, event):
+        if self._native and not self._view_attached:
+            self.attach_view()
+        super().showEvent(event)
+
+    def attach_layer(self, player):
+        lib = self._load_layer_lib()
         status = ct.c_int()
         self._native = lib.chik_layer_attach(int(self.winId()), player.handle,
                                              trace.TRACE, ct.byref(status))
         if not self._native:
             raise RuntimeError(f"IOSurface render context failed ({status.value})")
-        self._layer_lib = lib
+        self._view_attached = True
 
     def close_layer(self):
         if self._native:
@@ -72,6 +138,7 @@ class IOSurface(QWidget):
                 self._resize_notice = None
             self._layer_lib.chik_layer_detach(self._native)
             self._native = None
+            self._view_attached = False
 
     def install_scroll_monitor(self, callback):
         if self._scroll_monitor:
@@ -132,9 +199,12 @@ class IOSurface(QWidget):
             self._geometry_key = key
 
     def sync_layer_geometry(self, *, repaint_crop=False):
-        if not self._native or self._geometry_depth:
+        if not self._native or not self._view_attached or self._geometry_depth:
             return
         key = (*self._layer_geometry(), self.devicePixelRatioF())
+        if self._m4 and self._geometry_key is None and not key[4]:
+            self._geometry_key = key
+            return
         if self._geometry_key == key:
             if repaint_crop:
                 self.paint_layer_crop()
@@ -149,7 +219,7 @@ class IOSurface(QWidget):
 
     @contextmanager
     def layer_transition(self):
-        if not self._native:
+        if not self._native or not self._view_attached:
             yield
             return
         outer = self._geometry_depth == 0
