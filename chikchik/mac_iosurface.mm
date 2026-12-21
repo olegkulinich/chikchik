@@ -337,6 +337,9 @@ struct Renderer {
                 std::lock_guard lock(mutex);
                 hasVideoFrame = true;
                 hadFrame = true;
+                // A seed may have arrived while update() consumed a paused frame.
+                if ((!target.width || !target.height) && geometry.width && geometry.height)
+                    redraw = true;
             }
             const bool shouldRender = (flags & MPV_RENDER_UPDATE_FRAME)
                 || (force && (!skipBlackForce || hadFrame));
@@ -573,22 +576,22 @@ extern "C" void chik_layer_geometry(void *pointer, double x, double y, double w,
     self.geometry.width = width;
     self.geometry.height = height;
     ++self.geometry.generation;
-    if (self.transitioning || (wasHidden && sizeChanged)) {
+    const bool invalidated = self.transitioning || (wasHidden && sizeChanged);
+    if (invalidated) {
         ++self.geometry.presentationEpoch;
     } else if (self.counters) {
         fprintf(stderr, "iosurface.resize %llu %u %dx%d\n",
                 clock_gettime_nsec_np(CLOCK_UPTIME_RAW), self.geometry.generation, width, height);
     }
     self.transitioning = false;
+    // Hiding the host clears the CA surface, not mpv's paused frame.
+    // Cancellation already invalidates hasVideoFrame in seed_geometry(0, 0).
     if (!visible) {
-        self.hasVideoFrame = false;
         self.redraw = false;
-    } else if (m4 && wasHidden && !sizeChanged && prevWidth > 0) {
-        // Pre-seeded geometry matches; keep any in-flight or published frame.
-        self.redraw = false;
-    } else {
-        self.redraw = visible;
+    } else if (!m4 || !wasHidden || sizeChanged || prevWidth <= 0 || invalidated) {
+        self.redraw = true;
     }
+    // When the seed matches, preserve any queued redraw as well as in-flight work.
     self.ready.notify_all();
 }
 
