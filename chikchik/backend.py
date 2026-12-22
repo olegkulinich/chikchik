@@ -219,6 +219,11 @@ class MediaInfo:
         return self.codec == "prores" and self.sequence is None
 
     @property
+    def large_prores_xq(self) -> bool:
+        return (self.prores and self.profile.lower() == "xq"
+                and max(self.width, self.height) >= 3840)
+
+    @property
     def alpha(self) -> bool:
         """Transparency (PNG sequences, ProRes 4444 / 4444 XQ, QuickTime Animation…):
         checkerboard in the view, black in .mp4/.gif, kept in .png and Copy Frame."""
@@ -1103,7 +1108,8 @@ def hwdec_for(info: MediaInfo | None, env=os.environ, cpus: int | None = None) -
             and info.pix_fmt in ("yuv420p", "yuv420p10le", "nv12", "p010le")):
         return "videotoolbox"
     if MAC_DIRECT_PRORES and info.prores:
-        return "videotoolbox"
+        # Direct VT can stall for ~200 ms on 4K XQ even when mpv reports no drops.
+        return "auto-copy" if info.large_prores_xq else "videotoolbox"
     if (cpus or os.cpu_count() or 1) < 4:               # weak CPU: keep the GPU decoding
         return "auto-copy"
     fmt = info.pix_fmt or ""
@@ -1128,10 +1134,7 @@ def decoder_options(info: MediaInfo | None, env=os.environ, cpus: int | None = N
         parts.append(f"hwdec={hwdec}")
     # The four-thread startup preset could not sustain 24 fps on 4K ProRes XQ.
     # Leave thread selection to mpv for these clips, as for other large sources.
-    large_prores_xq = (info is not None and info.codec == "prores"
-                       and info.profile.lower() == "xq"
-                       and max(info.width, info.height) >= 3840)
-    if info is not None and info.intra_only and not large_prores_xq:
+    if info is not None and info.intra_only and not info.large_prores_xq:
         parts.append(intra_threads_option(env, cpus))
     return ",".join(p for p in parts if p)
 
