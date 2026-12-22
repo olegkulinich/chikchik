@@ -197,6 +197,8 @@ static bool m4Enabled()
 struct Renderer {
     ChikChikVideoHost *host = nil;
     CALayer *video = [CALayer layer];
+    CALayer *heldFrame = nil;
+    bool revealOnPublish = false;
     CAShapeLayer *cropShade = [CAShapeLayer layer];
     CGRect cropHole = CGRectZero;
     CALayer *overlay = [CALayer layer];
@@ -472,6 +474,13 @@ struct Renderer {
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 video.contents = (__bridge ::id)surface;
+                if (revealOnPublish && targetGeometry.width == geometry.width
+                        && targetGeometry.height == geometry.height) {
+                    video.opacity = 1;
+                    [heldFrame removeFromSuperlayer];
+                    heldFrame = nil;
+                    revealOnPublish = false;
+                }
                 [CATransaction commit];
                 [CATransaction flush];
                 if (counters)
@@ -614,6 +623,35 @@ extern "C" bool chik_layer_frame_ready(void *pointer)
     std::unique_lock lock(self.mutex, std::try_to_lock);
     return lock && self.layerVisible && self.frameMatches()
         && self.host && !self.host.hidden && self.video.contents != nil;
+}
+
+// GUI thread. Keep the outgoing IOSurface at its original position while the
+// live layer is laid out and mpv switches files. No pixel copy or GL readback.
+extern "C" void chik_layer_hold_frame(void *pointer, bool hold)
+{
+    auto &self = *static_cast<Renderer *>(pointer);
+    std::lock_guard lock(self.mutex);
+    if (hold) {
+        // A second load may supersede the first before its frame is published.
+        self.revealOnPublish = false;
+        if (self.heldFrame || !self.layerVisible || !self.video.contents) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.heldFrame = [CALayer layer];
+        self.heldFrame.frame = self.video.frame;
+        self.heldFrame.contentsGravity = self.video.contentsGravity;
+        self.heldFrame.contents = self.video.contents;
+        [self.host.layer insertSublayer:self.heldFrame above:self.video];
+        self.video.opacity = 0;
+        [CATransaction commit];
+    } else if (self.heldFrame) {
+        // Reject any render begun before the matching playback restart.
+        // A paused first frame may already have been rendered underneath.
+        ++self.geometry.presentationEpoch;
+        self.revealOnPublish = true;
+        self.redraw = true;
+        self.ready.notify_all();
+    }
 }
 
 extern "C" void chik_layer_begin(void *pointer, bool atomicTransition)

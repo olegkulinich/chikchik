@@ -65,6 +65,7 @@ class IOSurface(QWidget):
             function.restype, function.argtypes = result, args
         for name, (result, *args) in {
             "frame_ready": (ct.c_bool, ct.c_void_p),
+            "hold_frame": (None, ct.c_void_p, ct.c_bool),
             "prepare": (ct.c_void_p, ct.c_bool),
             "bind_player": (ct.c_bool, ct.c_void_p, ct.c_void_p, ct.POINTER(ct.c_int)),
             "attach_view": (None, ct.c_void_p, ct.c_void_p),
@@ -199,6 +200,12 @@ class IOSurface(QWidget):
             self._native = None
             self._startup_frame_cb = None
             self._view_attached = False
+
+    def hold_layer_frame(self, hold: bool) -> None:
+        if self._native and self._view_attached:
+            toggle = getattr(self._layer_lib, "chik_layer_hold_frame", None)
+            if toggle is not None:
+                toggle(self._native, hold)
 
     def startup_frame_ready(self):
         if not self._native or not self._view_attached:

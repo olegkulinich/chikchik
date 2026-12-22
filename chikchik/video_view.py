@@ -1186,6 +1186,9 @@ class VideoView(VideoSurface):
         if load is None:
             return
         self._set_audio_gain(0.0)
+        # The replacement token also identifies the incoming picture, even
+        # for a muted or paused clip. Freeze before load() resets the zoom.
+        self.hold_layer_frame(True)
         self._audio_timeout.start()
         if not load():
             self._finish_audio_swap(self._audio_swap)
@@ -1195,6 +1198,7 @@ class VideoView(VideoSurface):
             return
         self._audio_timeout.stop()
         self._audio_swap = self._audio_entry = None
+        self.hold_layer_frame(False)
         self._ramp_audio(1.0, 40)
 
     def seek_relative(self, delta: float) -> None:
