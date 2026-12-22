@@ -34,6 +34,14 @@ if ENABLED:
     _user32.DefWindowProcW.restype = ctypes.c_ssize_t
     _user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
     _user32.GetWindowLongW.restype = wintypes.LONG
+    _user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.WindowFromPoint.argtypes = (wintypes.POINT,)
+    _user32.WindowFromPoint.restype = wintypes.HWND
+    _user32.IsChild.argtypes = (wintypes.HWND, wintypes.HWND)
+    _user32.IsChild.restype = wintypes.BOOL
+    _user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+    _user32.GetAsyncKeyState.restype = ctypes.c_short
     _dwm.DwmExtendFrameIntoClientArea.argtypes = (wintypes.HWND, ctypes.c_void_p)
     _dwm.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
     _dwm.DwmDefWindowProc.argtypes = (*_user32.DefWindowProcW.argtypes, ctypes.POINTER(ctypes.c_ssize_t))
@@ -436,6 +444,31 @@ def set_topmost(hwnd, on: bool) -> None:
 
 def is_topmost(hwnd) -> bool:
     return bool(_user32.GetWindowLongW(hwnd, -20) & 0x0008)  # GWL_EXSTYLE, WS_EX_TOPMOST
+
+
+def any_mouse_button_down() -> bool:
+    """Whether any primary/secondary/middle mouse button is physically pressed."""
+    if not ENABLED:
+        return False
+    return any(_user32.GetAsyncKeyState(vk) & 0x8000 for vk in (0x01, 0x02, 0x04))
+
+
+def cursor_over_window(widget) -> bool:
+    """Whether the physical cursor hits `widget` (or its child HWND) without occlusion."""
+    if not ENABLED or not widget.isVisible() or widget.isMinimized():
+        return False
+    from PySide6.QtCore import Qt
+
+    if not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+        return False
+    point = wintypes.POINT()
+    if not _user32.GetCursorPos(ctypes.byref(point)):
+        return False
+    hit = _user32.WindowFromPoint(point)
+    if not hit:
+        return False
+    owner = int(widget.winId())
+    return int(hit) == owner or bool(_user32.IsChild(wintypes.HWND(owner), wintypes.HWND(hit)))
 
 
 def window_size(hwnd) -> tuple[int, int, int, int] | None:
