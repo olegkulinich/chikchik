@@ -624,6 +624,7 @@ class D3D11Surface(QWidget):
         if not self._first_frame_ready:
             self._first_frame_ready = True
             self.sync_surface()
+            self.update()
             self.first_frame_ready.emit()
 
     def prepare_file_replacement(self, open_file):
@@ -1030,7 +1031,7 @@ class D3D11Surface(QWidget):
         self._sync_geometry()
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(
-            theme.VIDEO_BG if self.has_video else self.empty_background))
+            theme.VIDEO_BG if (self.has_video and self._first_frame_ready) else self.empty_background))
         if not self.has_video:
             painter.setPen(QColor(theme.DIM))
             painter.drawText(self.rect(), Qt.AlignCenter, self.empty_text)
