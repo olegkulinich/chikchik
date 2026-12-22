@@ -63,6 +63,8 @@ if ENABLED:
     _user32.AttachThreadInput.restype = wintypes.BOOL
     _dwm.DwmExtendFrameIntoClientArea.argtypes = (wintypes.HWND, ctypes.c_void_p)
     _dwm.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+    _dwm.DwmFlush.argtypes = ()
+    _dwm.DwmFlush.restype = ctypes.c_long
     _dwm.DwmDefWindowProc.argtypes = (*_user32.DefWindowProcW.argtypes, ctypes.POINTER(ctypes.c_ssize_t))
     _dwm.DwmDefWindowProc.restype = wintypes.BOOL
 
@@ -512,11 +514,14 @@ def ensure_startup_foreground(widget) -> bool:
             _user32.SetFocus(handle)
         return False
     if not fg:
+        _dwm.DwmFlush()
         _user32.SetForegroundWindow(handle)
         return int(_user32.GetForegroundWindow() or 0) == hwnd
     buf = ctypes.create_unicode_buffer(64)
     if not _user32.GetClassNameW(wintypes.HWND(fg), buf, 64) or buf.value not in _SHELL_FOREGROUND_CLASSES:
         return False
+    # Let DWM commit DWMWA_CLOAK=0 so the Taskbar sees an uncloaked window on activation.
+    _dwm.DwmFlush()
     if _user32.SetForegroundWindow(handle) and int(_user32.GetForegroundWindow() or 0) == hwnd:
         return True
     my_tid = _kernel32.GetCurrentThreadId()
