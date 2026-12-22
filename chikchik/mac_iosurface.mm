@@ -5,6 +5,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -17,6 +18,7 @@
 using ResizeCallback = void (*)(double, double, double *, double *);
 using ResizeNotice = void (*)();
 using ScrollCallback = bool (*)(double, double, double, double, int, bool);
+using StartupFrameCallback = void (*)(uint32_t, int, int, bool);
 
 enum class ScrollPhase { Wheel, Begin, Update, End, Momentum };
 
@@ -186,8 +188,14 @@ struct Geometry {
 }
 @end
 
+static bool m4Enabled()
+{
+    const char *value = getenv("QTC_MAC_M4");
+    return value == nullptr || strcmp(value, "0") != 0;
+}
+
 struct Renderer {
-    ChikChikVideoHost *host;
+    ChikChikVideoHost *host = nil;
     CALayer *video = [CALayer layer];
     CAShapeLayer *cropShade = [CAShapeLayer layer];
     CGRect cropHole = CGRectZero;
@@ -198,12 +206,23 @@ struct Renderer {
     std::mutex mutex;
     std::condition_variable ready;
     Geometry geometry;
+    Geometry publishedFrame;
+    uint32_t pendingStartupId = 0;
+    bool pendingNonBlack = false;
+    mpv_handle *pendingPlayer = nullptr;
+    bool playerBound = false;
     bool pending = false;
     bool redraw = false;
     bool stopping = false;
     bool transitioning = false;
     bool initialized = false;
+    bool hasVideoFrame = false;
+    bool layerVisible = false;
     int status = MPV_ERROR_VO_INIT_FAILED;
+    double dlopenMs = 0.0;
+    double cglMs = 0.0;
+    double mpvCtxMs = 0.0;
+    std::atomic<StartupFrameCallback> startupCallback{nullptr};
     std::thread worker;
 
     explicit Renderer(bool counters) : counters(counters) {}
@@ -233,10 +252,12 @@ struct Renderer {
         self.ready.notify_all();
     }
 
-    void run(mpv_handle *player)
+    void run(mpv_handle *initialPlayer)
     {
         @autoreleasepool {
+            const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             void *gl = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_NOW);
+            const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             CGLPixelFormatAttribute attrs[] = {
                 kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
                 kCGLPFAAccelerated, (CGLPixelFormatAttribute)0
@@ -248,12 +269,34 @@ struct Renderer {
                 CGLCreateContext(format, nullptr, &context);
                 CGLReleasePixelFormat(format);
             }
-            mpv_render_context *renderer = nullptr;
-            int result = MPV_ERROR_VO_INIT_FAILED;
+            bool glReady = false;
             if (context && gl && CGLSetCurrentContext(context) == kCGLNoError) {
                 GLint interval = 1;
                 CGLError error = CGLSetParameter(context, kCGLCPSwapInterval, &interval);
                 if (counters) fprintf(stderr, "iosurface.swap_interval %d %d\n", interval, error);
+                glReady = true;
+            }
+
+            const auto cglEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            mpv_handle *player = initialPlayer;
+            if (!player) {
+                std::unique_lock lock(mutex);
+                ready.wait(lock, [&] { return playerBound || stopping; });
+                if (stopping) {
+                    if (context) {
+                        CGLSetCurrentContext(nullptr);
+                        CGLReleaseContext(context);
+                    }
+                    if (gl) dlclose(gl);
+                    return;
+                }
+                player = pendingPlayer;
+            }
+
+            mpv_render_context *renderer = nullptr;
+            int result = MPV_ERROR_VO_INIT_FAILED;
+            const auto bindStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (glReady && player) {
                 mpv_opengl_init_params init = {glSymbol, gl};
                 mpv_render_param params[] = {
                     {MPV_RENDER_PARAM_API_TYPE, (void *)MPV_RENDER_API_TYPE_OPENGL},
@@ -261,10 +304,13 @@ struct Renderer {
                     {MPV_RENDER_PARAM_INVALID, nullptr}
                 };
                 result = mpv_render_context_create(&renderer, player, params);
+                mpvCtxMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - bindStart) / 1e6;
                 if (renderer) mpv_render_context_set_update_callback(renderer, updated, this);
             }
             {
                 std::lock_guard lock(mutex);
+                dlopenMs = (t1 - t0) / 1e6;
+                cglMs = (cglEnd - t1) / 1e6;
                 status = result;
                 initialized = true;
                 ready.notify_all();
@@ -287,9 +333,11 @@ struct Renderer {
         glGenTextures(1, &texture);
         glGenFramebuffers(1, &fbo);
         uint32_t id = 0;
+        const bool skipBlackForce = m4Enabled();
         while (true) {
             Geometry target;
             bool force;
+            bool hadFrame;
             {
                 std::unique_lock lock(mutex);
                 ready.wait(lock, [&] { return pending || redraw || stopping; });
@@ -298,9 +346,20 @@ struct Renderer {
                 force = redraw;
                 redraw = false;
                 target = geometry;
+                hadFrame = hasVideoFrame;
             }
             const auto flags = mpv_render_context_update(renderer);
-            if (target.width && target.height && (force || (flags & MPV_RENDER_UPDATE_FRAME))) {
+            if (flags & MPV_RENDER_UPDATE_FRAME) {
+                std::lock_guard lock(mutex);
+                hasVideoFrame = true;
+                hadFrame = true;
+                // A seed may have arrived while update() consumed a paused frame.
+                if ((!target.width || !target.height) && geometry.width && geometry.height)
+                    redraw = true;
+            }
+            const bool shouldRender = (flags & MPV_RENDER_UPDATE_FRAME)
+                || (force && (!skipBlackForce || hadFrame));
+            if (target.width && target.height && shouldRender) {
                 @autoreleasepool {
                     publish(context, renderer, texture, fbo, ++id, target);
                 }
@@ -308,6 +367,52 @@ struct Renderer {
         }
         glDeleteFramebuffers(1, &fbo);
         glDeleteTextures(1, &texture);
+    }
+
+    // Call with mutex held. A hidden seed is eligible only at its original size.
+    bool frameMatches() const
+    {
+        return !stopping && !transitioning && hasVideoFrame && geometry.width > 0
+            && publishedFrame.width == geometry.width && publishedFrame.height == geometry.height
+            && publishedFrame.presentationEpoch == geometry.presentationEpoch;
+    }
+
+    // Called after publication or when a matching hidden seed becomes visible.
+    // The Python callback may acquire the GIL and flush the startup log to disk.
+    void deliverStartup(std::unique_lock<std::mutex> &lock)
+    {
+        if (!pendingStartupId || !layerVisible || !frameMatches()) return;
+        const auto id = pendingStartupId;
+        pendingStartupId = 0;
+        const bool nonBlack = pendingNonBlack;
+        const auto frame = publishedFrame;
+        auto cb = nonBlack ? startupCallback.exchange(nullptr) : startupCallback.load();
+        lock.unlock();
+        if (cb) cb(id, frame.width, frame.height, nonBlack);
+    }
+
+    static bool sampleFrame(IOSurfaceRef surface, int width, int height)
+    {
+        bool nonBlack = false;
+        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+            const uint8_t *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surface));
+            const size_t stride = IOSurfaceGetBytesPerRow(surface);
+            if (base && stride >= static_cast<size_t>(width) * 4) {
+                for (int gy = 1; gy <= 5 && !nonBlack; ++gy) {
+                    const int sy = std::min(height - 1, height * gy / 6);
+                    const uint32_t *row = reinterpret_cast<const uint32_t *>(base + sy * stride);
+                    for (int gx = 1; gx <= 5; ++gx) {
+                        const int sx = std::min(width - 1, width * gx / 6);
+                        if ((row[sx] & 0x00FFFFFFu) != 0) {
+                            nonBlack = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        }
+        return nonBlack;
     }
 
     void publish(CGLContextObj context, mpv_render_context *renderer, GLuint texture,
@@ -362,7 +467,7 @@ struct Renderer {
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             if (counters) burnID(id, gen, width, height);
             glFinish();
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             if (!transitioning && targetGeometry.presentationEpoch == geometry.presentationEpoch) {
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
@@ -372,6 +477,19 @@ struct Renderer {
                 if (counters)
                     fprintf(stderr, "iosurface.frame %llu %u %u %dx%d\n",
                             clock_gettime_nsec_np(CLOCK_UPTIME_RAW), id, gen, width, height);
+                publishedFrame = hasVideoFrame ? targetGeometry : Geometry{};
+                pendingStartupId = 0;
+                if (startupCallback.load() && frameMatches()) {
+                    lock.unlock();
+                    // The worker owns surface until CFRelease, even across a resize.
+                    const bool nonBlack = sampleFrame(surface, width, height);
+                    lock.lock();
+                    if (frameMatches() && startupCallback.load()) {
+                        pendingStartupId = id;
+                        pendingNonBlack = nonBlack;
+                        deliverStartup(lock);
+                    }
+                }
             }
         } else {
             fprintf(stderr, "iosurface.render_error %s\n", mpv_error_string(status));
@@ -380,21 +498,10 @@ struct Renderer {
     }
 };
 
-extern "C" void *chik_layer_attach(void *view, mpv_handle *player, bool counters, int *status)
+static void attachHostView(Renderer *renderer, void *view)
 {
-    auto *renderer = new Renderer(counters);
-    renderer->worker = std::thread([renderer, player] { renderer->run(player); });
-    {
-        std::unique_lock lock(renderer->mutex);
-        renderer->ready.wait(lock, [&] { return renderer->initialized; });
-        *status = renderer->status;
-    }
-    if (*status < 0) {
-        renderer->worker.join();
-        delete renderer;
-        return nullptr;
-    }
-
+    if (!view || renderer->host)
+        return;
     NSView *parent = (__bridge NSView *)view;
     renderer->host = [[ChikChikVideoHost alloc] initWithFrame:parent.bounds];
     renderer->host.layer = [CALayer layer];
@@ -417,13 +524,105 @@ extern "C" void *chik_layer_attach(void *view, mpv_handle *player, bool counters
     [renderer->host.layer addSublayer:renderer->cropOutline];
     [renderer->host.layer addSublayer:renderer->cropHandleFill];
     [parent addSubview:renderer->host positioned:NSWindowBelow relativeTo:nil];
+}
+
+extern "C" void *chik_layer_prepare(bool counters)
+{
+    auto *renderer = new Renderer(counters);
+    renderer->worker = std::thread([renderer] { renderer->run(nullptr); });
     return renderer;
+}
+
+extern "C" bool chik_layer_bind_player(void *pointer, mpv_handle *player, int *status)
+{
+    auto *renderer = static_cast<Renderer *>(pointer);
+    {
+        std::lock_guard lock(renderer->mutex);
+        renderer->pendingPlayer = player;
+        renderer->playerBound = true;
+        renderer->ready.notify_all();
+    }
+    {
+        std::unique_lock lock(renderer->mutex);
+        renderer->ready.wait(lock, [&] { return renderer->initialized; });
+        if (status) *status = renderer->status;
+        return renderer->status >= 0;
+    }
+}
+
+extern "C" void chik_layer_attach_view(void *pointer, void *view)
+{
+    auto *renderer = static_cast<Renderer *>(pointer);
+    attachHostView(renderer, view);
+}
+
+extern "C" void chik_layer_seed_geometry(void *pointer, int width, int height)
+{
+    auto &self = *static_cast<Renderer *>(pointer);
+    std::lock_guard lock(self.mutex);
+    if (self.layerVisible)
+        return;
+    const int w = std::max(0, width);
+    const int h = std::max(0, height);
+    if (w == 0 || h == 0) {
+        self.geometry.width = 0;
+        self.geometry.height = 0;
+        self.hasVideoFrame = false;
+        self.pendingStartupId = 0;
+        self.publishedFrame = {};
+        ++self.geometry.generation;
+        ++self.geometry.presentationEpoch;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.video.contents = nil;
+        [CATransaction commit];
+        return;
+    }
+    if (w != self.geometry.width || h != self.geometry.height) {
+        ++self.geometry.presentationEpoch;
+        self.pendingStartupId = 0;
+    }
+    self.geometry.width = w;
+    self.geometry.height = h;
+    ++self.geometry.generation;
+    self.redraw = self.hasVideoFrame;
+    self.ready.notify_all();
+}
+
+extern "C" void *chik_layer_attach(void *view, mpv_handle *player, bool counters, int *status)
+{
+    auto *renderer = new Renderer(counters);
+    renderer->worker = std::thread([renderer, player] { renderer->run(player); });
+    {
+        std::unique_lock lock(renderer->mutex);
+        renderer->ready.wait(lock, [&] { return renderer->initialized; });
+        *status = renderer->status;
+    }
+    if (*status < 0) {
+        renderer->worker.join();
+        delete renderer;
+        return nullptr;
+    }
+    attachHostView(renderer, view);
+    return renderer;
+}
+
+// GUI thread only. Never wait for an in-flight GL/CA publication.
+extern "C" bool chik_layer_frame_ready(void *pointer)
+{
+    auto &self = *static_cast<Renderer *>(pointer);
+    std::unique_lock lock(self.mutex, std::try_to_lock);
+    return lock && self.layerVisible && self.frameMatches()
+        && self.host && !self.host.hidden && self.video.contents != nil;
 }
 
 extern "C" void chik_layer_begin(void *pointer, bool atomicTransition)
 {
     auto &self = *static_cast<Renderer *>(pointer);
-    const bool liveResize = !atomicTransition && self.host.inLiveResize;
+    if (!self.host)
+        return;
+    const bool m4 = m4Enabled();
+    const bool liveResize = !atomicTransition && (self.host.inLiveResize || (m4 && self.host.hidden));
     {
         std::lock_guard lock(self.mutex);
         // During a live drag the layer can scale a frame rendered at a nearby size.
@@ -438,6 +637,10 @@ extern "C" void chik_layer_geometry(void *pointer, double x, double y, double w,
                                     bool visible)
 {
     auto &self = *static_cast<Renderer *>(pointer);
+    if (!self.host)
+        return;
+    const bool m4 = m4Enabled();
+    const bool wasHidden = self.host.hidden;
     self.host.frame = self.host.superview.bounds;
     const NSRect viewport = self.host.bounds;
     const NSRect backing = [self.host convertRectToBacking:NSMakeRect(x, y, w, h)];
@@ -450,22 +653,38 @@ extern "C" void chik_layer_geometry(void *pointer, double x, double y, double w,
     self.host.hidden = !visible;
     if (!visible) self.video.contents = nil;
     [CATransaction commit];
-    [CATransaction flush];
+    if (!m4 || !wasHidden)
+        [CATransaction flush];
 
     // Publish the new size after the window and layer positions have been flushed.
     const int width = visible ? std::max(1, (int)std::lround(NSWidth(backing))) : 0;
     const int height = visible ? std::max(1, (int)std::lround(NSHeight(backing))) : 0;
-    std::lock_guard lock(self.mutex);
+    std::unique_lock lock(self.mutex);
+    const int prevWidth = self.geometry.width;
+    const bool sizeChanged = (width != self.geometry.width || height != self.geometry.height);
+    self.layerVisible = visible;
     self.geometry.width = width;
     self.geometry.height = height;
     ++self.geometry.generation;
-    if (self.transitioning) ++self.geometry.presentationEpoch;
-    else if (self.counters)
+    const bool invalidated = self.transitioning || (wasHidden && sizeChanged);
+    if (invalidated || sizeChanged || !visible) self.pendingStartupId = 0;
+    if (invalidated) {
+        ++self.geometry.presentationEpoch;
+    } else if (self.counters) {
         fprintf(stderr, "iosurface.resize %llu %u %dx%d\n",
                 clock_gettime_nsec_np(CLOCK_UPTIME_RAW), self.geometry.generation, width, height);
+    }
     self.transitioning = false;
-    self.redraw = visible;
+    // Hiding the host clears the CA surface, not mpv's paused frame.
+    // Cancellation already invalidates hasVideoFrame in seed_geometry(0, 0).
+    if (!visible) {
+        self.redraw = false;
+    } else if (!m4 || !wasHidden || sizeChanged || prevWidth <= 0 || invalidated) {
+        self.redraw = true;
+    }
+    // When the seed matches, preserve any queued redraw as well as in-flight work.
     self.ready.notify_all();
+    self.deliverStartup(lock);
 }
 
 extern "C" void chik_layer_overlay(void *pointer, const void *pixels,
@@ -551,16 +770,32 @@ extern "C" void chik_layer_fit_crop(void *pointer, double canvasHeight, double s
     CGPathRelease(fill);
 }
 
+extern "C" void chik_layer_set_startup_callback(void *pointer, StartupFrameCallback callback)
+{
+    auto &self = *static_cast<Renderer *>(pointer);
+    self.startupCallback.store(callback, std::memory_order_release);
+}
+
+extern "C" void chik_layer_init_timings(void *pointer, double *dlopenMs, double *cglMs, double *mpvCtxMs)
+{
+    auto &self = *static_cast<Renderer *>(pointer);
+    if (dlopenMs) *dlopenMs = self.dlopenMs;
+    if (cglMs) *cglMs = self.cglMs;
+    if (mpvCtxMs) *mpvCtxMs = self.mpvCtxMs;
+}
+
 extern "C" void chik_layer_detach(void *pointer)
 {
     auto *self = static_cast<Renderer *>(pointer);
+    self->startupCallback.store(nullptr, std::memory_order_release);
     {
         std::lock_guard lock(self->mutex);
         self->stopping = true;
         self->ready.notify_all();
     }
     self->worker.join();
-    [self->host removeFromSuperview];
+    if (self->host)
+        [self->host removeFromSuperview];
     delete self;
 }
 
@@ -595,6 +830,7 @@ static NSCursor *canvasCursor(const char *shape)
 extern "C" void chik_layer_cursor(void *pointer, const char *shape)
 {
     ChikChikVideoHost *host = static_cast<Renderer *>(pointer)->host;
+    if (!host) return;
     NSCursor *cursor = canvasCursor(shape);
     if (host.hoverCursor != cursor) {
         host.hoverCursor = cursor;

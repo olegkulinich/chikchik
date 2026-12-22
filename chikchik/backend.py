@@ -17,7 +17,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from . import early_probe
-from .video_backend import MAC_DIRECT_HEVC
+from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -376,17 +376,31 @@ def ffmpeg_has_filter(name: str) -> bool:
 # --------------------------------------------------------------- probe
 
 
-def probe_media(path: Path) -> MediaInfo:
+def probe_media(path: Path, *, keyframes_first: bool = False) -> MediaInfo:
     result = early_probe.take_media(path)
-    if result is None:
-        result = _run([
-            executable("ffprobe"),
-            "-v", "error",
-            "-show_format",
-            "-show_streams",
-            "-of", "json",
-            str(path),
-        ])
+    if result is not None:
+        return _parse_media(result)
+
+    command = [executable("ffprobe"), "-v", "error"]
+    fields = ["-show_format", "-show_streams", "-of", "json", str(path)]
+    if keyframes_first:
+        # Some MP4s put many video packets before the first audio packet.
+        # Keep the full stream scan but skip decoding inter frames during it.
+        quick = _run([*command, "-skip_frame:v", "nokey", *fields])
+        if not quick.returncode and not quick.stderr.strip():
+            try:
+                info = _parse_media(quick)
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError):
+                pass
+            else:
+                # A cut without a usable keyframe can lack T97's pixel format.
+                if (info.pix_fmt and info.codec != "unknown" and info.width > 0
+                        and info.height > 0 and info.fps > 0):
+                    return info
+    return _parse_media(_run([*command, *fields]))
+
+
+def _parse_media(result: subprocess.CompletedProcess) -> MediaInfo:
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "FFprobe could not open the file")
 
@@ -1088,6 +1102,8 @@ def hwdec_for(info: MediaInfo | None, env=os.environ, cpus: int | None = None) -
     if (MAC_DIRECT_HEVC and info.codec == "hevc" and info.width >= 3840
             and info.pix_fmt in ("yuv420p", "yuv420p10le", "nv12", "p010le")):
         return "videotoolbox"
+    if MAC_DIRECT_PRORES and info.prores:
+        return "videotoolbox"
     if (cpus or os.cpu_count() or 1) < 4:               # weak CPU: keep the GPU decoding
         return "auto-copy"
     fmt = info.pix_fmt or ""
@@ -1158,7 +1174,8 @@ class Probe:
                 self._info = probe_sequence(sequence)
                 startup_log.mark("probe thread: sequence probed")
             else:
-                self._info = probe_media(self.path)
+                quick = sys.platform == "darwin" and self.path.suffix.lower() == ".mp4"
+                self._info = probe_media(self.path, keyframes_first=quick)
                 startup_log.mark("probe thread: ffprobe done")
         except BaseException as exc:      # handed to the GUI thread in result()
             self._error = exc
@@ -1168,6 +1185,11 @@ class Probe:
         if self._thread.is_alive() or self._error is not None:
             return None
         return self._info
+
+    def ready_within(self, timeout: float) -> bool:
+        """Wait at most timeout seconds for a successful startup probe."""
+        self._thread.join(timeout)
+        return self.peek() is not None
 
     def result(self) -> MediaInfo:
         self._thread.join()

@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QCursor, QOpenGLContext, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication
-from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
+from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
 
 if USE_D3D11:
     from .d3d11_view import D3D11Surface as VideoSurface
@@ -78,6 +78,18 @@ class VideoView(VideoSurface):
         self.frame_duration_s: float | None = None   # for frame-accurate seeks
         import mpv  # imported late so app.py can prepare the DLL path first
 
+        try:
+            if USE_IOSURFACE:
+                self.prepare_layer()
+            self._init_player(mpv)
+        except Exception:
+            if USE_IOSURFACE:
+                self.close_layer()
+            if hasattr(self, "player"):
+                self.player.terminate()
+            raise
+
+    def _init_player(self, mpv):
         self.setMinimumSize(320, 180)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -91,7 +103,7 @@ class VideoView(VideoSurface):
             # E4 build 2: no GPU interop — the -copy decoders hand frames back to the CPU, and
             # loading the interops (d3d11va, dxva2, cuda, vulkan…) cost ~65 ms of the render
             # context (bench 2026-11-15: window −70 ms, first frame −80 ms).
-            gpu_hwdec_interop="auto" if MAC_DIRECT_HEVC else "no",
+            gpu_hwdec_interop="auto" if (MAC_DIRECT_HEVC or MAC_DIRECT_PRORES) else "no",
             osc=False,
             input_default_bindings=False,
             input_vo_keyboard=False,
@@ -239,11 +251,7 @@ class VideoView(VideoSurface):
             self._upscale = "bilinear"
 
         if USE_IOSURFACE:
-            try:
-                self.attach_layer(self.player)
-            except Exception:
-                self.player.terminate()
-                raise
+            self.bind_layer(self.player)
 
     def paintEvent(self, event) -> None:
         if not USE_IOSURFACE:
@@ -857,25 +865,33 @@ class VideoView(VideoSurface):
 
     def _send_preload(self) -> None:
         if self._preload_waiting and self._preload_url is not None:
-            self._preload_waiting = False
             target = self._preload_url()
             if target is None:
                 startup_log.mark("preload: url not ready, given up")
+                self._preload_waiting = False
                 return
             decoder = self._decoder()
             if decoder is None:
+                if not (USE_IOSURFACE and self._m4):
+                    self._preload_waiting = False
                 return
+            self._preload_waiting = False
             self._preloaded = target
             startup_log.mark("mpv: loadfile sent (preload)", once=True)
             self._loadfile(target, decoder)
 
+    def retry_preload(self) -> None:
+        if self._preload_waiting and self._preload_url is not None:
+            self._send_preload()
+
     def cancel_preload(self) -> None:
-        if self._preloaded is not None:
-            sent = not self._preload_waiting
-            self._preloaded = None
-            self._preload_waiting = False
-            if sent:
-                self._command("stop")
+        if USE_IOSURFACE and not self.has_video:
+            self.seed_layer_geometry(None)
+        sent = self._preloaded is not None and not self._preload_waiting
+        self._preloaded = None
+        self._preload_waiting = False
+        if sent:
+            self._command("stop")
 
     def load(self, path: Path | str, frame_size: tuple[int, int], aid: int | None,
              sid: int | None = None, autoplay: bool = True,
