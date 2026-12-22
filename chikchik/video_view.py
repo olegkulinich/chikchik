@@ -170,6 +170,7 @@ class VideoView(VideoSurface):
             self._audio_gain = 1.0
             self._audio_entry = None
             self._last_audio_restart = None
+            self._last_audio_end = None
             self._audio_load = None
             self._audio_fade = QVariantAnimation(self)
             self._audio_fade.valueChanged.connect(self._set_audio_gain)
@@ -803,7 +804,8 @@ class VideoView(VideoSurface):
                     if audio_entry and audio_entry[0] == self._playing_entry:
                         self._audio_file_ready.emit(audio_entry[1])
                 elif event_id == self._mpv.MpvEventID.END_FILE:
-                    if audio_entry and audio_entry[0] == event.data.playlist_entry_id:
+                    self._last_audio_end = event.data.playlist_entry_id
+                    if audio_entry and audio_entry[0] == self._last_audio_end:
                         self._audio_file_ready.emit(audio_entry[1])
             if USE_D3D11:
                 self._on_native_file_event(event)
@@ -968,7 +970,7 @@ class VideoView(VideoSurface):
                 else:
                     self._replacement_ready.emit(replacement)
             if audio_swap is not None and audio_swap is self._audio_swap:
-                if error or entry is None or entry == self._last_audio_restart:
+                if error or entry is None or entry in (self._last_audio_restart, self._last_audio_end):
                     self._audio_file_ready.emit(audio_swap)
                 else:
                     self._audio_entry = (entry, audio_swap)

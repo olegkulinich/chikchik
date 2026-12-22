@@ -477,8 +477,8 @@ struct Renderer {
                 if (revealOnPublish && targetGeometry.width == geometry.width
                         && targetGeometry.height == geometry.height) {
                     video.opacity = 1;
-                    [heldFrame removeFromSuperlayer];
-                    heldFrame = nil;
+                    heldFrame.hidden = YES;
+                    heldFrame.contents = nil;
                     revealOnPublish = false;
                 }
                 [CATransaction commit];
@@ -521,6 +521,11 @@ static void attachHostView(Renderer *renderer, void *view)
     renderer->video.opaque = YES;
     renderer->video.masksToBounds = YES;
     renderer->video.contentsGravity = kCAGravityResizeAspect;
+    // Keep the NSView layer hierarchy fixed while the GL worker publishes frames.
+    renderer->heldFrame = [CALayer layer];
+    renderer->heldFrame.hidden = YES;
+    renderer->heldFrame.opaque = YES;
+    renderer->heldFrame.masksToBounds = YES;
     renderer->cropShade.hidden = YES;
     renderer->cropShade.fillRule = kCAFillRuleEvenOdd;
     renderer->cropShade.fillColor = [NSColor colorWithWhite:0 alpha:140.0 / 255].CGColor;
@@ -529,6 +534,7 @@ static void attachHostView(Renderer *renderer, void *view)
     renderer->cropOutline.hidden = YES;
     renderer->cropHandleFill.hidden = YES;
     [renderer->host.layer addSublayer:renderer->video];
+    [renderer->host.layer addSublayer:renderer->heldFrame];
     [renderer->host.layer addSublayer:renderer->overlay];
     [renderer->host.layer addSublayer:renderer->cropOutline];
     [renderer->host.layer addSublayer:renderer->cropHandleFill];
@@ -630,21 +636,22 @@ extern "C" bool chik_layer_frame_ready(void *pointer)
 extern "C" void chik_layer_hold_frame(void *pointer, bool hold)
 {
     auto &self = *static_cast<Renderer *>(pointer);
+    if (!self.host)
+        return;
     std::lock_guard lock(self.mutex);
     if (hold) {
         // A second load may supersede the first before its frame is published.
         self.revealOnPublish = false;
-        if (self.heldFrame || !self.layerVisible || !self.video.contents) return;
+        if (self.heldFrame.contents || !self.layerVisible || !self.video.contents) return;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        self.heldFrame = [CALayer layer];
         self.heldFrame.frame = self.video.frame;
         self.heldFrame.contentsGravity = self.video.contentsGravity;
         self.heldFrame.contents = self.video.contents;
-        [self.host.layer insertSublayer:self.heldFrame above:self.video];
+        self.heldFrame.hidden = NO;
         self.video.opacity = 0;
         [CATransaction commit];
-    } else if (self.heldFrame) {
+    } else if (self.heldFrame.contents) {
         // Reject any render begun before the matching playback restart.
         // A paused first frame may already have been rendered underneath.
         ++self.geometry.presentationEpoch;
