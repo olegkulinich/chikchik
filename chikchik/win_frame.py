@@ -29,7 +29,10 @@ if ENABLED:
     from PySide6.QtCore import QAbstractNativeEventFilter, QPoint
 
     _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
     _dwm = ctypes.windll.dwmapi
+    _kernel32.GetCurrentThreadId.argtypes = ()
+    _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     _user32.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
     _user32.DefWindowProcW.restype = ctypes.c_ssize_t
     _user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
@@ -42,6 +45,22 @@ if ENABLED:
     _user32.IsChild.restype = wintypes.BOOL
     _user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
     _user32.GetAsyncKeyState.restype = ctypes.c_short
+    _user32.GetForegroundWindow.argtypes = ()
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+    _user32.BringWindowToTop.restype = wintypes.BOOL
+    _user32.GetFocus.argtypes = ()
+    _user32.GetFocus.restype = wintypes.HWND
+    _user32.SetFocus.argtypes = (wintypes.HWND,)
+    _user32.SetFocus.restype = wintypes.HWND
+    _user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    _user32.AttachThreadInput.restype = wintypes.BOOL
     _dwm.DwmExtendFrameIntoClientArea.argtypes = (wintypes.HWND, ctypes.c_void_p)
     _dwm.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
     _dwm.DwmDefWindowProc.argtypes = (*_user32.DefWindowProcW.argtypes, ctypes.POINTER(ctypes.c_ssize_t))
@@ -469,6 +488,50 @@ def cursor_over_window(widget) -> bool:
         return False
     owner = int(widget.winId())
     return int(hit) == owner or bool(_user32.IsChild(wintypes.HWND(owner), wintypes.HWND(hit)))
+
+
+_SHELL_FOREGROUND_CLASSES = frozenset({
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+})
+
+
+def ensure_startup_foreground(widget) -> bool:
+    """If the Windows Taskbar or Desktop kept foreground across cloaked startup,
+    reclaim foreground for the newly uncloaked window without stealing from user apps."""
+    if not ENABLED or not widget.isVisible() or widget.isMinimized():
+        return False
+    hwnd = int(widget.winId())
+    handle = wintypes.HWND(hwnd)
+    fg = int(_user32.GetForegroundWindow() or 0)
+    if fg == hwnd:
+        focus = int(_user32.GetFocus() or 0)
+        if focus != hwnd and not (focus and _user32.IsChild(handle, wintypes.HWND(focus))):
+            _user32.SetFocus(handle)
+        return False
+    if not fg:
+        _user32.SetForegroundWindow(handle)
+        return int(_user32.GetForegroundWindow() or 0) == hwnd
+    buf = ctypes.create_unicode_buffer(64)
+    if not _user32.GetClassNameW(wintypes.HWND(fg), buf, 64) or buf.value not in _SHELL_FOREGROUND_CLASSES:
+        return False
+    if _user32.SetForegroundWindow(handle) and int(_user32.GetForegroundWindow() or 0) == hwnd:
+        return True
+    my_tid = _kernel32.GetCurrentThreadId()
+    fg_tid = _user32.GetWindowThreadProcessId(wintypes.HWND(fg), None)
+    attached = False
+    if fg_tid and fg_tid != my_tid:
+        attached = bool(_user32.AttachThreadInput(my_tid, fg_tid, True))
+    try:
+        _user32.BringWindowToTop(handle)
+        _user32.SetForegroundWindow(handle)
+        _user32.SetFocus(handle)
+    finally:
+        if attached:
+            _user32.AttachThreadInput(my_tid, fg_tid, False)
+    return int(_user32.GetForegroundWindow() or 0) == hwnd
 
 
 def window_size(hwnd) -> tuple[int, int, int, int] | None:

@@ -250,6 +250,11 @@ def main() -> int:
                 theme.dwm_flush()
                 startup_log.mark("DwmFlush before uncloak")
             theme.cloak(window, False)
+            if sys.platform == "win32":
+                from . import win_frame
+
+                if win_frame.ensure_startup_foreground(window):
+                    startup_log.mark("window foreground restored from Shell")
             startup_log.mark(f"window uncloaked ({source})")
             gl_warm.release()
             if not paths:
