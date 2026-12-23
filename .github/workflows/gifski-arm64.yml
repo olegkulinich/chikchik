@@ -2,39 +2,31 @@ name: G3 gifski arm64
 on:
   push:
     branches: [mac-g3-gifski-arm64]
-    paths: ['.github/workflows/gifski-arm64.yml']
+    paths: ['.github/workflows/gifski-arm64.yml', 'packaging/macos/build_gifski.sh']
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 15
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
-      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ImageOptim/gifski
-          ref: 1060eab4500a20f27e2fa3ab7e85473d0e921cbd
           persist-credentials: false
-      - name: Build CLI with Y4M and without FFmpeg
+      - name: Build and validate Apple Silicon CLI
         run: |
           set -eu
-          test "$(uname -m)" = arm64
           rustc -Vv
-          cargo tree --locked -e normal > dependencies.txt
-          if grep -i ffmpeg dependencies.txt; then exit 1; fi
-          cargo build --locked --release --bin gifski
-          cp target/release/gifski .
-          ./gifski --version | grep -F '1.34.0'
+          bash packaging/macos/build_gifski.sh
+          cd gifski
           ./gifski --help | grep -i y4m
           otool -L gifski
           codesign --verify --strict gifski
+          cp gifski-LICENSE.txt LICENSE
           shasum -a 256 gifski LICENSE | tee SHA256SUMS
-          tar czf gifski-arm64.tar.gz gifski LICENSE SHA256SUMS dependencies.txt
+          tar czf gifski-arm64.tar.gz gifski LICENSE SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: gifski-arm64
-          path: gifski-arm64.tar.gz
+          path: gifski/gifski-arm64.tar.gz
           retention-days: 14
