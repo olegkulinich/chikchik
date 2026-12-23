@@ -61,6 +61,8 @@ jobs:
           cp COPYING.GPLv2 LICENSE.md "$RUNNER_TEMP/media-notices/"
           "$RUNNER_TEMP/media/bin/ffmpeg" -version > "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
           printf '\nSource: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\n' >> "$RUNNER_TEMP/media-notices/FFmpeg-build.txt"
+      - name: Build gifski CLI without FFmpeg
+        run: bash packaging/macos/build_gifski.sh
       - name: Build and inspect the app
         run: |
           python packaging/macos/build.py \
