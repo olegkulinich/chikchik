@@ -774,9 +774,12 @@ class _WindowCaptionButton(QPushButton):
 class _WindowTitle(QWidget):
     """V2 top toolbar, with room for the system caption buttons."""
 
+    CONTENT_HEIGHT = 32
+    HEIGHT = CONTENT_HEIGHT + 1  # 32 px controls + 1 px bottom divider above the video
+
     def __init__(self, window: MainWindow, trim: QPushButton, crop: QPushButton):
         super().__init__(window._central)
-        self.setFixedHeight(32)
+        self.setFixedHeight(self.HEIGHT)
         self.setObjectName("WindowTitle")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self._caption_lights = None
@@ -852,7 +855,7 @@ class _WindowTitle(QWidget):
         for i, control in enumerate(self._caption_buttons.values()):
             start = left + round(i * (right - left) / 3)
             end = left + round((i + 1) * (right - left) / 3)
-            control.setGeometry(start, 0, end - start, self.height())
+            control.setGeometry(start, 0, end - start, self.CONTENT_HEIGHT)
         fullscreen = window.isFullScreen()
         button = self._caption_buttons[win_frame.HTMAXBUTTON]
         label = "Exit Fullscreen" if fullscreen else "Restore" if window.isMaximized() else "Maximize"
@@ -875,7 +878,7 @@ class _WindowTitle(QWidget):
         has_caption = self._caption_lights is not None
         overlay_caption = has_caption and window._mac_v2_overlay_title()
         left = 82 if has_caption else theme.HGAP
-        center_y = self.height() // 2
+        center_y = self.CONTENT_HEIGHT // 2
         if has_caption:
             self._caption_lights.setVisible(overlay_caption)
             if overlay_caption:
@@ -939,7 +942,7 @@ class _WindowTitle(QWidget):
         if not after_native_resize and observer.in_live_resize():
             self._caption_alignment.start()
             return
-        observer.align_caption_buttons(self.mapTo(window, QPoint(0, self.height() // 2)).y())
+        observer.align_caption_buttons(self.mapTo(window, QPoint(0, self.CONTENT_HEIGHT // 2)).y())
 
     def align_caption_after_native_resize(self) -> None:
         self._align_native_caption(after_native_resize=True)
@@ -4825,7 +4828,7 @@ class MainWindow(QMainWindow):
         self.title_strip.setGeometry(area.x(), area.y(), area.width(), self.title_strip.HEIGHT)
         self.title_strip.raise_()
         if self._mac_v2_overlay_title():
-            geometry = QRect(area.x(), area.y(), area.width(), 32)
+            geometry = QRect(area.x(), area.y(), area.width(), self._window_title.height())
             if self._window_title.geometry() == geometry:
                 self._window_title._place_controls()
             else:

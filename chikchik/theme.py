@@ -375,6 +375,7 @@ QWidget#WindowTransport QPushButton#ExportSettings {{
 }}
 QWidget#WindowTransport QPushButton#ExportSettings:checked {{ color: {V2_BUTTON_ACCENT}; }}
 QWidget#WindowTransport {{ border-top: 1px solid #3B3B3B; }}
+QWidget#WindowTitle {{ border-bottom: 1px solid #3B3B3B; }}
 QWidget#WindowTransport[emptyCanvas="true"], QWidget#WindowTitle[emptyCanvas="true"],
 QWidget#TitleStrip[emptyCanvas="true"] {{ background: {V2_EMPTY}; border: none; }}
 QWidget#WindowTransport QPushButton#WindowExport {{ padding: 0 6px; }}
