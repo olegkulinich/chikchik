@@ -5571,6 +5571,7 @@ class MainWindow(QMainWindow):
                 start=start, duration=duration, crop=self._effective_crop(),
                 fast=kind == "copy",
                 crf=self.config.crf, preset=self.config.preset,
+                gif_quality=self.config.gif_quality,
                 audio=self.audio if kind != "gif" else None,
                 subtitle=self.subtitle, scale=self.scale,
                 output_size=self._custom_output_size(self._scale_width),
@@ -5618,7 +5619,7 @@ class MainWindow(QMainWindow):
         if not success:
             self._remove(job.temporary_output)
             if error:
-                self._error("FFmpeg error", error)
+                self._error("Export error" if job.kind == "gif" else "FFmpeg error", error)
             else:
                 self.toast.show_message("Export cancelled", action=False, ms=3000)
             return
@@ -5812,11 +5813,17 @@ class MainWindow(QMainWindow):
         popover.popup_over(self.video)
 
     def _sync_settings_encoder(self) -> None:
-        """T16b: Quality/Speed only matter for x264 (.mp4). T56: Settings can stay open
-        while the format changes, so this follows every format change."""
+        """T16b/T145: Quality/Speed follow the active export format (MP4 or GIF).
+        T56: Settings can stay open while the format changes, so this follows every format change."""
         if self._settings_popover is not None:
-            enabled = self._kind() == "mp4" or (not self._v2_layout and self.info is None)
-            self._settings_popover.set_encoder_enabled(enabled)
+            kind = self._kind()
+            if kind == "mp4" or (not self._v2_layout and self.info is None):
+                mode = "mp4"
+            elif kind == "gif":
+                mode = "gif"
+            else:
+                mode = "none"
+            self._settings_popover.set_encoder_mode(mode)
 
     @staticmethod
     def _remove(path: Path) -> None:
