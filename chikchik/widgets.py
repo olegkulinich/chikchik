@@ -954,9 +954,21 @@ class Timeline(QWidget):
         self.update()
 
     def set_position(self, position: float) -> None:
-        if self._drag is None and abs(position - self.position) > 1e-4:
-            self.position = position
-            self.update()
+        if self._drag is not None or position == self.position:
+            return
+        if sys.platform != "darwin":
+            if abs(position - self.position) > 1e-4:
+                self.position = position
+                self.update()
+            return
+        # Keep exact time even when both painted markers stay on the same pixel.
+        old, self.position = self.position, position
+        if self.duration > 0 and round(self._x(old)) == round(self._x(position)):
+            left = self._track_left()
+            scale = self._track_span() / self.duration
+            if round(left + old * scale) == round(left + position * scale):
+                return
+        self.update()
 
     def show_position(self, position: float) -> None:
         """Set the playhead even during a drag (edge preview / return)."""

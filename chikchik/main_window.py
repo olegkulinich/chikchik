@@ -1290,6 +1290,9 @@ class MainWindow(QMainWindow):
         # T1: a press anywhere outside the field being edited applies it and leaves it.
         QApplication.instance().installEventFilter(self)
 
+        self._mac_poll_suspended = False
+        self._mac_hover_key = None
+        self._mac_hover_refresh = 0.0
         self.poll = QTimer(self)
         self.poll.setInterval(30)
         self.poll.timeout.connect(self._poll)
@@ -2885,9 +2888,13 @@ class MainWindow(QMainWindow):
                     self._finish_fullscreen_field_scrub()
             self._sync_fullscreen_overlay_cursor()
         self._sync_play()
+        if sys.platform == "darwin" and self.isMinimized() and self._mac_can_suspend_poll():
+            # Finish this tick, including pointer cleanup. mpv continues independently.
+            self._mac_poll_suspended = True
+            self.poll.stop()
         if self._v2_layout:
             if sys.platform == "darwin":
-                self._sync_mac_button_hover()
+                self._sync_mac_button_hover(polling=True)
                 if USE_IOSURFACE:
                     self._sync_mac_timeline_hover()
             else:
@@ -2912,7 +2919,9 @@ class MainWindow(QMainWindow):
             self._hold_until = 0.0
         self.timeline.set_position(position)
         if not self.time_field.is_busy():
-            self.time_field.setText(self._fmt(position))
+            text = self._fmt(position)
+            if sys.platform != "darwin" or self.time_field.text() != text or self.time_field._value != text:
+                self.time_field.setText(text)
         dims = self.video.display_size()
         if dims != self._last_dims:
             self._last_dims = dims
@@ -4566,6 +4575,14 @@ class MainWindow(QMainWindow):
         else:
             self._drag_offset = press - frame.topLeft()
 
+    def _mac_can_suspend_poll(self) -> bool:
+        return (not self._fullscreen and self._mac_fs_pending is None
+                and not self._minimize_after_fullscreen and self._window_drag_button is None
+                and self._fullscreen_scrub_field is None and self.video._press is None
+                and self.video._pan is None and not self._video_scrub
+                and not self.timeline.is_dragging() and not self.time_field.is_busy()
+                and not QApplication.mouseButtons() and QWidget.mouseGrabber() is None)
+
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if (event.type() == QEvent.Type.ActivationChange and getattr(self, "_ui_ready", False)
@@ -4580,6 +4597,10 @@ class MainWindow(QMainWindow):
                 self._raise_pinned_window()
         if event.type() != QEvent.Type.WindowStateChange:
             return
+        if self._mac_poll_suspended and not self.isMinimized():
+            self._mac_poll_suspended = False
+            self._mac_hover_key = None
+            self.poll.start()
         if self._mac_fullscreen_observer and self._mac_fullscreen_observer.active:
             return
         self.title_strip.sync()
@@ -5249,9 +5270,18 @@ class MainWindow(QMainWindow):
         self._sync_mac_button_hover()
 
     def _sync_mac_timeline_hover(self) -> None:
+        pos = QCursor.pos()
+        timeline = self.timeline
         hovered = (self._controls_window_active() and QApplication.activePopupWidget() is None
-                   and self.childAt(self.mapFromGlobal(QCursor.pos())) is self.timeline)
-        self.timeline.sync_ruler_hover(hovered)
+                   and self.childAt(self.mapFromGlobal(pos)) is timeline)
+        timeline.sync_ruler_hover(hovered)
+        # AppKit can miss mouse moves and leaves after changing Hide UI.
+        if self._fullscreen or self._mac_fs_pending is not None:
+            return
+        if hovered and self._window_drag_button is None and QWidget.mouseGrabber() in (None, timeline):
+            timeline.sync_fullscreen_cursor(timeline.mapFromGlobal(pos), QApplication.queryKeyboardModifiers())
+        elif timeline._trim_hover is not None and not timeline.is_dragging() and timeline._pan is None:
+            timeline._set_trim_hover(None)
 
     def _mac_scroll_wheel(self, pixel_x, pixel_y, wheel_x, wheel_y, phase, inverted) -> bool:
         # Keep a gesture on its starting surface across AppKit style changes
@@ -5309,7 +5339,7 @@ class MainWindow(QMainWindow):
         mac = self._mac_fullscreen_observer
         return mac.is_key_window() if mac else self.isActiveWindow()
 
-    def _sync_mac_button_hover(self) -> None:
+    def _sync_mac_button_hover(self, *, polling: bool = False) -> None:
         hovered = None
         active = self._controls_window_active()
         popup = QApplication.activePopupWidget()
@@ -5320,6 +5350,17 @@ class MainWindow(QMainWindow):
                 candidate = candidate.parentWidget()
             if isinstance(candidate, QPushButton) and candidate.isEnabled():
                 hovered = candidate
+        # Keep the hit test live. Only defer the full button scan while idle.
+        if (polling and self._window_drag_button is None and self._mac_fs_pending is None
+                and QWidget.mouseGrabber() is None and not QApplication.mouseButtons()):
+            key = (hovered, active, popup is not None, self._ui_mode, self._fullscreen, self.isMinimized())
+            now = time.monotonic()
+            if key == self._mac_hover_key and now < self._mac_hover_refresh:
+                return
+            self._mac_hover_key = key
+            self._mac_hover_refresh = now + 0.15
+        else:
+            self._mac_hover_key = None
         # Changing the AppKit window style can drop Qt enter/leave events.
         for button in self._central.findChildren(QPushButton):
             over = button is hovered
@@ -5968,6 +6009,7 @@ class MainWindow(QMainWindow):
         for popover in (self._settings_popover, self._hotkeys_popover):   # T56: not modal —
             if popover is not None:                                        # they'd keep the app alive
                 popover.close()
+        self._mac_poll_suspended = False
         self.poll.stop()
         self.video.finish_trackpad_swipe()
         self.video.shutdown()
