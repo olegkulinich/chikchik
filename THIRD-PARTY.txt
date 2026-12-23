@@ -7,6 +7,12 @@ FFmpeg 9.0.2 (gyan.dev "release essentials" build) - GNU GPL v3
   Source:  https://github.com/FFmpeg/FFmpeg/tree/946fcce07b
   Build:   https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2
 
+gifski 1.34.0 (official Windows CLI build) - GNU AGPL v3
+  Files:   gifski\gifski.exe (run as a separate program)
+  License: licenses\gifski-LICENSE.txt
+  Source:  https://github.com/ImageOptim/gifski/tree/1.34.0
+  Build:   https://github.com/ImageOptim/gifski/releases/tag/1.34.0
+
 libmpv 0.42.0 (official x86_64 LGPL build) - GNU LGPL v2.1 or later
   Files:   mpv-2.dll
   License: licenses\mpv-LICENSE.LGPL

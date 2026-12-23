@@ -6,6 +6,7 @@ rem ---------------------------------------------------------------- inputs
 rem  project folder:  libmpv-2.dll or mpv-2.dll  (release libmpv, x86_64)
 rem  project folder:  LICENSE.LGPL  (from the same libmpv zip, goes into the installer)
 rem  ffmpeg folder:   ffmpeg.exe, ffprobe.exe, LICENSE  (gyan.dev release essentials)
+rem  gifski folder:   gifski.exe, LICENSE  (official gifski release archive)
 
 set MPV_DLL=
 if exist "mpv-2.dll" set MPV_DLL=mpv-2.dll
@@ -27,6 +28,14 @@ if not exist "ffmpeg\LICENSE" (
     echo [ERROR] ffmpeg\LICENSE not found - copy LICENSE from the FFmpeg archive.
     goto error
 )
+if not exist "gifski\gifski.exe" (
+    echo [ERROR] gifski\gifski.exe not found - copy win\gifski.exe from the gifski release archive.
+    goto error
+)
+if not exist "gifski\LICENSE" (
+    echo [ERROR] gifski\LICENSE not found - copy LICENSE from the gifski release archive.
+    goto error
+)
 if not exist "LICENSE.LGPL" (
     echo [ERROR] LICENSE.LGPL not found - copy it from the libmpv zip.
     goto error
@@ -38,8 +47,10 @@ if errorlevel 1 (
     goto error
 )
 for /f "tokens=3" %%v in ('ffmpeg\ffmpeg.exe -version ^| findstr /B /C:"ffmpeg version"') do set FFMPEG_VERSION=%%v
+for /f "tokens=*" %%v in ('gifski\gifski.exe --version') do set GIFSKI_VERSION=%%v
 echo mpv DLL: %MPV_DLL%
 echo FFmpeg:  %FFMPEG_VERSION%
+echo gifski:  %GIFSKI_VERSION%
 
 rem ------------------------------------------------------------ python env
 rem  CI (GitHub Actions sets CI=true): Python and pinned packages come from the
@@ -93,6 +104,9 @@ if errorlevel 1 goto error
 xcopy /e /i /y /q "ffmpeg" "%OUT%\ffmpeg" >nul
 if errorlevel 1 goto error
 if exist "%OUT%\ffmpeg\ffplay.exe" del /q "%OUT%\ffmpeg\ffplay.exe"
+if not exist "%OUT%\gifski" mkdir "%OUT%\gifski"
+copy /y "gifski\gifski.exe" "%OUT%\gifski\gifski.exe" >nul
+if errorlevel 1 goto error
 rem T30: icon of the "ChikChik! -> GIF" Explorer item, next to the exe
 copy /y "assets\icons\gif.ico" "%OUT%\gif.ico" >nul
 if errorlevel 1 goto error
