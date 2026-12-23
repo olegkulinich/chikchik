@@ -166,10 +166,14 @@ def v2_icon(name: str, *, checkable: bool = False) -> QIcon:
     if cache and key in _V2_ICONS:
         return QIcon(_V2_ICONS[key])
     icon = QIcon(str(asset_path(f"icons/v2/{name}.svg")))
+    disabled = asset_path(f"icons/v2/{name}-disabled.svg")
+    has_disabled = disabled.exists()
+    if has_disabled:
+        icon.addFile(str(disabled), mode=QIcon.Mode.Disabled, state=QIcon.State.Off)
     if checkable:
         icon.addFile(str(asset_path(f"icons/v2/{name}-active.svg")),
                      mode=QIcon.Mode.Normal, state=QIcon.State.On)
-        icon.addFile(str(asset_path(f"icons/v2/{name}.svg")),
+        icon.addFile(str(disabled if has_disabled else asset_path(f"icons/v2/{name}.svg")),
                      mode=QIcon.Mode.Disabled, state=QIcon.State.On)
     if cache:
         _V2_ICONS[key] = icon
