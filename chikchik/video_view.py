@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QCursor, QOpenGLContext, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication
-from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
+from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
 
 if USE_D3D11:
     from .d3d11_view import D3D11Surface as VideoSurface
@@ -78,6 +78,18 @@ class VideoView(VideoSurface):
         self.frame_duration_s: float | None = None   # for frame-accurate seeks
         import mpv  # imported late so app.py can prepare the DLL path first
 
+        try:
+            if USE_IOSURFACE:
+                self.prepare_layer()
+            self._init_player(mpv)
+        except Exception:
+            if USE_IOSURFACE:
+                self.close_layer()
+            if hasattr(self, "player"):
+                self.player.terminate()
+            raise
+
+    def _init_player(self, mpv):
         self.setMinimumSize(320, 180)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -91,7 +103,7 @@ class VideoView(VideoSurface):
             # E4 build 2: no GPU interop — the -copy decoders hand frames back to the CPU, and
             # loading the interops (d3d11va, dxva2, cuda, vulkan…) cost ~65 ms of the render
             # context (bench 2026-11-15: window −70 ms, first frame −80 ms).
-            gpu_hwdec_interop="auto" if MAC_DIRECT_HEVC else "no",
+            gpu_hwdec_interop="auto" if (MAC_DIRECT_HEVC or MAC_DIRECT_PRORES) else "no",
             osc=False,
             input_default_bindings=False,
             input_vo_keyboard=False,
@@ -158,6 +170,7 @@ class VideoView(VideoSurface):
             self._audio_gain = 1.0
             self._audio_entry = None
             self._last_audio_restart = None
+            self._last_audio_end = None
             self._audio_load = None
             self._audio_fade = QVariantAnimation(self)
             self._audio_fade.valueChanged.connect(self._set_audio_gain)
@@ -239,11 +252,7 @@ class VideoView(VideoSurface):
             self._upscale = "bilinear"
 
         if USE_IOSURFACE:
-            try:
-                self.attach_layer(self.player)
-            except Exception:
-                self.player.terminate()
-                raise
+            self.bind_layer(self.player)
 
     def paintEvent(self, event) -> None:
         if not USE_IOSURFACE:
@@ -795,7 +804,8 @@ class VideoView(VideoSurface):
                     if audio_entry and audio_entry[0] == self._playing_entry:
                         self._audio_file_ready.emit(audio_entry[1])
                 elif event_id == self._mpv.MpvEventID.END_FILE:
-                    if audio_entry and audio_entry[0] == event.data.playlist_entry_id:
+                    self._last_audio_end = event.data.playlist_entry_id
+                    if audio_entry and audio_entry[0] == self._last_audio_end:
                         self._audio_file_ready.emit(audio_entry[1])
             if USE_D3D11:
                 self._on_native_file_event(event)
@@ -857,25 +867,33 @@ class VideoView(VideoSurface):
 
     def _send_preload(self) -> None:
         if self._preload_waiting and self._preload_url is not None:
-            self._preload_waiting = False
             target = self._preload_url()
             if target is None:
                 startup_log.mark("preload: url not ready, given up")
+                self._preload_waiting = False
                 return
             decoder = self._decoder()
             if decoder is None:
+                if not (USE_IOSURFACE and self._m4):
+                    self._preload_waiting = False
                 return
+            self._preload_waiting = False
             self._preloaded = target
             startup_log.mark("mpv: loadfile sent (preload)", once=True)
             self._loadfile(target, decoder)
 
+    def retry_preload(self) -> None:
+        if self._preload_waiting and self._preload_url is not None:
+            self._send_preload()
+
     def cancel_preload(self) -> None:
-        if self._preloaded is not None:
-            sent = not self._preload_waiting
-            self._preloaded = None
-            self._preload_waiting = False
-            if sent:
-                self._command("stop")
+        if USE_IOSURFACE and not self.has_video:
+            self.seed_layer_geometry(None)
+        sent = self._preloaded is not None and not self._preload_waiting
+        self._preloaded = None
+        self._preload_waiting = False
+        if sent:
+            self._command("stop")
 
     def load(self, path: Path | str, frame_size: tuple[int, int], aid: int | None,
              sid: int | None = None, autoplay: bool = True,
@@ -952,7 +970,7 @@ class VideoView(VideoSurface):
                 else:
                     self._replacement_ready.emit(replacement)
             if audio_swap is not None and audio_swap is self._audio_swap:
-                if error or entry is None or entry == self._last_audio_restart:
+                if error or entry is None or entry in (self._last_audio_restart, self._last_audio_end):
                     self._audio_file_ready.emit(audio_swap)
                 else:
                     self._audio_entry = (entry, audio_swap)
@@ -1170,6 +1188,9 @@ class VideoView(VideoSurface):
         if load is None:
             return
         self._set_audio_gain(0.0)
+        # The replacement token also identifies the incoming picture, even
+        # for a muted or paused clip. Freeze before load() resets the zoom.
+        self.hold_layer_frame(True)
         self._audio_timeout.start()
         if not load():
             self._finish_audio_swap(self._audio_swap)
@@ -1179,6 +1200,7 @@ class VideoView(VideoSurface):
             return
         self._audio_timeout.stop()
         self._audio_swap = self._audio_entry = None
+        self.hold_layer_frame(False)
         self._ramp_audio(1.0, 40)
 
     def seek_relative(self, delta: float) -> None:

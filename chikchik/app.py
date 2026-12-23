@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from . import gl_warm  # noqa: I001 — E2 (A): before PySide6, so the warm-up overlaps the imports
+from . import mac_warm
 from .video_backend import USE_D3D11, USE_IOSURFACE
 
 # E4: desktop OpenGL straight away — skips Qt's GPU blacklist probe (bench: native window
@@ -17,6 +18,7 @@ from .video_backend import USE_D3D11, USE_IOSURFACE
 os.environ.setdefault("QT_OPENGL", "desktop")
 
 gl_warm.start()
+mac_warm.start()
 if startup_log.ENABLED:          # which hidden switches this run had (bench variants)
     _switches = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items())
                          if (k.startswith("QTC_") and k != "QTC_STARTUP_LOG")
@@ -44,7 +46,10 @@ class MacApplication(QApplication):
 
     def event(self, event):
         if event.type() == QEvent.Type.FileOpen and event.file():
-            self._pending_files.append(Path(event.file()))
+            file_path = Path(event.file())
+            if startup_log.ENABLED:
+                startup_log.mark(f"Finder: FileOpen ({file_path.name})", once=True)
+            self._pending_files.append(file_path)
             self._drain_files()
             return True
         return super().event(event)
@@ -167,6 +172,7 @@ def main() -> int:
     if sys.platform == "darwin":
         from .mac_relative_drag import install
         install(app)
+        startup_log.mark("mac: relative_drag installed")
     app.setApplicationName("ChikChik")
     app.setOrganizationName("ChikChik")
     app.setApplicationVersion(VERSION)
@@ -182,10 +188,12 @@ def main() -> int:
     finder_launch = isinstance(app, MacApplication) and not paths
     if finder_launch:
         app.processEvents()
+        startup_log.mark("Finder: processEvents pass 1")
 
     from . import theme
 
     theme.load_fonts(app)
+    startup_log.mark("theme: fonts loaded")
     app.setStyleSheet(theme.stylesheet())
     # Keep the bundle ICNS in the Dock instead of replacing it with the Windows ICO.
     if sys.platform != "darwin" or not getattr(sys, "frozen", False):
@@ -213,6 +221,8 @@ def main() -> int:
         # One more non-blocking pass after setup. Late arrivals still go
         # through bind_player. Only the first file follows the CLI preload.
         path = app.take_initial_file()
+        if startup_log.ENABLED:
+            startup_log.mark(f"Finder: take_initial_file ({'hit' if path is not None else 'none'})")
         if path is not None:
             from .backend import Probe
 
@@ -238,6 +248,12 @@ def main() -> int:
     # T38: show the window only after its first frame is drawn (no light flash).
     theme.cloak(window, True)
     uncloaked = False
+    # Only gate the initial file. Keep the native show/focus sequence intact
+    # and let late Finder events use the already visible empty window.
+    wait_for_surface = (USE_IOSURFACE and probe is not None
+                        and os.environ.get("QTC_MAC_M5", "").strip() != "0")
+    if wait_for_surface:
+        window.setWindowOpacity(0.0)
 
     flush = os.environ.get("QTC_UNCLOAK_FLUSH") == "1"     # E3 (T91) experiment, default off
 
@@ -249,13 +265,20 @@ def main() -> int:
             if USE_D3D11 or flush:      # T91: wait until DWM has composed the swapped frame (≤ 1 vsync)
                 theme.dwm_flush()
                 startup_log.mark("DwmFlush before uncloak")
+            if wait_for_surface:
+                window.setWindowOpacity(1.0)
             theme.cloak(window, False)
             startup_log.mark(f"window uncloaked ({source})")
             gl_warm.release()
             if not paths:
+                mac_warm.release()
                 startup_log.finish("done: no file")
+            elif sys.platform == "darwin":
+                QTimer.singleShot(1500, mac_warm.release)
 
     def uncloak_timer() -> None:
+        if wait_for_surface and not window.isVisible():
+            return
         if not uncloaked:
             startup_log.mark("uncloak by 1 s safety timer (no frame yet)")
         uncloak("1 s safety timer")
@@ -282,16 +305,50 @@ def main() -> int:
             window.video.surface_ready.connect(finish_native_trace, Qt.QueuedConnection)
             window.video.first_frame_ready.connect(finish_native_trace, Qt.QueuedConnection)
     elif USE_IOSURFACE:
-        QTimer.singleShot(0, window, lambda: uncloak("IOSurface window shown"))
+        if not wait_for_surface:
+            QTimer.singleShot(0, window, lambda: uncloak("IOSurface window shown"))
     else:
         window.video.frameSwapped.connect(lambda: uncloak())
-    QTimer.singleShot(1000, uncloak_timer)    # safety net if no frame arrives
+    QTimer.singleShot(1000, window, uncloak_timer)    # safety net if no frame arrives
     window.show()
     startup_log.mark("window.show()")
     startup_log.cpu("window.show()")
     if paths:
+        # open_path already joins the probe. Bound the transparent part of
+        # that same wait, since the GUI timer cannot run during a join.
+        if wait_for_surface and not probe.ready_within(0.2):
+            uncloak("slow or failed probe")
         window.open_path(Path(paths[0]), probe=probe)
         startup_log.mark("open_path returned")
+    if wait_for_surface and not uncloaked:
+        from PySide6.QtCore import QObject
+
+        # A preloaded surface can beat Qt's first paint. Start checking after
+        # the backing-store pass has returned, including the child controls.
+        class FirstPaint(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Type.Paint:
+                    obj.removeEventFilter(self)
+                    self.deleteLater()
+                    QTimer.singleShot(0, window, reveal_surface)
+                return False
+
+        # A black opening frame is valid. Stop polling on reveal or timeout.
+        def reveal_surface():
+            if uncloaked or not window.isVisible():
+                return
+            if not window.video.has_video:
+                uncloak("no video")
+            # Cocoa can still be laying out a 640×480 central widget at first paint.
+            elif (window.centralWidget().size() == window.contentsRect().size()
+                  and window.video.startup_frame_ready()):
+                uncloak("IOSurface frame ready")
+            else:
+                QTimer.singleShot(4, window, reveal_surface)
+
+        first_paint = FirstPaint(window)
+        window.installEventFilter(first_paint)
+        window.update()
     if isinstance(app, MacApplication):
         app.bind_player(window)
     if gif:          # after open_path: it sets the default format (T25)
@@ -303,6 +360,7 @@ def main() -> int:
         return app.exec()
     finally:
         gl_warm.release()
+        mac_warm.release()
         if USE_D3D11:
             import shiboken6
             player = window.video.player

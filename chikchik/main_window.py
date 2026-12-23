@@ -106,7 +106,7 @@ from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_ALIASES, MENU_SHORTCUTS, SCAL
                     display_key)
 from .updates import UpdateChecker
 from .video_view import VideoView
-from .video_backend import MAC_DIRECT_HEVC, USE_D3D11, USE_IOSURFACE
+from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
 from .widgets import (
     FieldGroup,
     _FieldEdit,
@@ -1258,6 +1258,8 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         startup_log.mark("MainWindow: _build_ui done")
+        if USE_IOSURFACE and self.video._m4:
+            self.video.retry_preload()
         # T22, Windows: an OpenGL window covering the whole monitor gets a DWM mode in
         # which menus and dialogs open *behind* it. Qt's own fix — a 1 px border in
         # fullscreen — is read from this property when the native window is created.
@@ -1318,7 +1320,7 @@ class MainWindow(QMainWindow):
         if restored and self.windowState() & Qt.WindowState.WindowFullScreen:   # never start fullscreen
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowFullScreen)
         startup_log.mark("MainWindow: geometry restored")
-        if startup_log.ENABLED:          # E2 build 2: native window + GL driver vs the DWM call
+        if startup_log.ENABLED and not (USE_IOSURFACE and self.video._m4):
             startup_log.cpu("before winId")       # E4 (T95): busy or waiting in winId?
             self.winId()
             startup_log.mark("MainWindow: native window (winId)")
@@ -1326,6 +1328,15 @@ class MainWindow(QMainWindow):
         theme.dark_title_bar(self)
         startup_log.mark("MainWindow: dark title bar")
         self._apply_layout()                     # T27: the remembered UI mode
+        if USE_IOSURFACE and self.video._m4:
+            self._central.resize(self.size())
+            self._root.activate()
+            self.video.retry_preload()
+            if self._preload is not None and self._probe is not None:
+                info = self._probe.peek()
+                if info is not None:
+                    self.video.seed_layer_geometry((info.width, info.height))
+            self.video.attach_view()
         if sys.platform == "darwin" and not self.isMaximized():
             # The Cocoa window is already created by the layout's native children.
             # Sync it before the first show can replace Qt's geometry.
@@ -1405,7 +1416,7 @@ class MainWindow(QMainWindow):
                 if info is None:
                     if sequence:                 # T96: a sequence is always intra-only
                         return intra_threads_option()
-                    if MAC_DIRECT_HEVC:          # Wait for the codec before choosing the decoder.
+                    if MAC_DIRECT_HEVC or MAC_DIRECT_PRORES:          # Wait for the codec before choosing the decoder.
                         return None
                 return decoder_options(info)
 

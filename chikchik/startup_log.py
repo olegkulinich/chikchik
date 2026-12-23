@@ -4,7 +4,7 @@ video frame.
 Enable: set QTC_STARTUP_LOG=1 before starting ChikChik!. The log goes to
 %TEMP%\\ChikChik-startup.log (or the path given instead of 1). Each start appends one
 block headed by the process id; times are milliseconds since the process was created
-(on Windows — including the PyInstaller bootloader), so they line up with an outside
+(Windows and macOS — including the PyInstaller bootloader), so they line up with an outside
 stopwatch such as tools/bench/bench_startup.py.
 
 E4 (T95): QTC_GL_TRACE=1 (together with QTC_STARTUP_LOG) also writes Qt's OpenGL/window
@@ -57,8 +57,58 @@ def _kernel32():
     return k
 
 
+def _darwin_process_age_ms() -> float | None:
+    """Milliseconds since this process was created on macOS (via proc_pidinfo)."""
+    try:
+        import ctypes
+
+        class _ProcBsdInfo(ctypes.Structure):
+            _fields_ = [
+                ("pbi_flags", ctypes.c_uint32),
+                ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32),
+                ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32),
+                ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32),
+                ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32),
+                ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32),
+                ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16),
+                ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32),
+                ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32),
+                ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32),
+                ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64),
+                ("pbi_start_tvusec", ctypes.c_uint64),
+            ]
+
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libsystem.proc_pidinfo.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+        ]
+        libsystem.proc_pidinfo.restype = ctypes.c_int
+        info = _ProcBsdInfo()
+        # PROC_PIDTBSDINFO = 3
+        if libsystem.proc_pidinfo(os.getpid(), 3, 0, ctypes.byref(info),
+                                  ctypes.sizeof(info)) != ctypes.sizeof(info):
+            return None
+        started = info.pbi_start_tvsec + info.pbi_start_tvusec / 1_000_000.0
+        age_ms = (time.time() - started) * 1000.0
+        return age_ms if age_ms >= 0.0 else 0.0
+    except Exception:
+        return None
+
+
 def _process_age_ms() -> float | None:
-    """Milliseconds since this process was created (Windows), else None."""
+    """Milliseconds since this process was created (Windows / macOS), else None."""
+    if sys.platform == "darwin":
+        return _darwin_process_age_ms()
     if os.name != "nt":
         return None
     try:
