@@ -4858,7 +4858,16 @@ class MainWindow(QMainWindow):
     def _sync_v2_button_hover(self) -> None:
         button = None
         pos = QCursor.pos()
-        if self.isActiveWindow() and QApplication.activePopupWidget() is None:
+        if win_frame.ENABLED:
+            can_hover = (
+                QApplication.activePopupWidget() is None
+                and not self._native_size_move
+                and (self.isActiveWindow() or not win_frame.any_mouse_button_down())
+                and win_frame.cursor_over_window(self)
+            )
+        else:
+            can_hover = self.isActiveWindow() and QApplication.activePopupWidget() is None
+        if can_hover:
             child = self._central.childAt(self._central.mapFromGlobal(pos))
             while child is not None and not isinstance(child, QPushButton):
                 child = child.parentWidget()

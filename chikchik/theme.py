@@ -355,6 +355,7 @@ QPushButton#WindowLoop:checked {{ background: {V2_BUTTON_ACTIVE}; }}
 QPushButton#WindowLoop:checked:disabled {{ background: {BUTTON_HOVER}; }}
 QPushButton#WindowPlay:hover, QPushButton#WindowPlay:checked {{ background: transparent; }}
 QPushButton#WindowRecents:disabled {{ color: {DIM}; background: transparent; }}
+QPushButton#WindowRecents:hover:enabled,
 QPushButton#WindowRecents[hovered="true"]:enabled,
 QPushButton#WindowRecents[popupOpen="true"]:enabled, QPushButton#WindowRecents:pressed {{
     background: {BUTTON_HOVER};

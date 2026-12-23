@@ -268,8 +268,14 @@ def main() -> int:
             if wait_for_surface:
                 window.setWindowOpacity(1.0)
             theme.cloak(window, False)
+            if sys.platform == "win32":
+                from . import win_frame
+
+                if win_frame.ensure_startup_foreground(window):
+                    startup_log.mark("window foreground restored from Shell")
             startup_log.mark(f"window uncloaked ({source})")
-            gl_warm.release()
+            if paths or not USE_D3D11:
+                gl_warm.release()
             if not paths:
                 mac_warm.release()
                 startup_log.finish("done: no file")
@@ -297,6 +303,10 @@ def main() -> int:
         window.video.surface_ready.connect(show_initial_surface, Qt.QueuedConnection)
         if paths:
             window.video.first_frame_ready.connect(show_initial_surface, Qt.QueuedConnection)
+        else:
+            # Keep the warm D3D11 device alive until the first video actually loads into
+            # the empty window so mpv doesn't have to re-initialize the driver on drop/Ctrl+Shift+O.
+            window.video.first_frame_ready.connect(gl_warm.release, Qt.QueuedConnection)
         if startup_log.ENABLED and paths:
             def finish_native_trace():
                 if uncloaked and window.video._startup_restart:
