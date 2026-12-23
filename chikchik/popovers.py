@@ -68,9 +68,9 @@ class SettingsPopover(Popover):
             ("slow", "Slow", "x264 preset slow"),
         ], "speed", hint="Slower — smaller file, same quality.", encoder=True)
         self.gif_quality = self._section("Quality", [
-            ("high", "High", "gifski Q95"),
-            ("medium", "Medium", "gifski Q85"),
-            ("low", "Low", "gifski Q75"),
+            ("high", "High", "gifski Q100"),
+            ("medium", "Medium", "gifski Q95"),
+            ("low", "Low", "gifski Q85"),
         ], "gif_quality", hint="Higher quality — bigger file.", gif_encoder=True)
         for section in self._gif_encoder_sections:
             section.setVisible(False)

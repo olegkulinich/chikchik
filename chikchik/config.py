@@ -10,13 +10,13 @@ from .backend import SCALES
 
 # Stored ids stay "normal"/"small" (shown as Medium/Low) so saved choices survive updates.
 QUALITY = {"high": 18, "normal": 20, "small": 25}
-GIF_QUALITY = {"high": 95, "medium": 85, "low": 75}
+GIF_QUALITY = {"high": 100, "medium": 95, "low": 85}
 SPEEDS = ("fast", "medium", "slow")
 SCALE_PRESETS = {f"{value:.2f}": value for value in SCALES}
 
 DEFAULTS = {
     "quality": "normal",     # high | normal | small  (High / Medium / Low)
-    "gif_quality": "high",   # high | medium | low    (gifski Q95 / Q85 / Q75)
+    "gif_quality": "medium", # high | medium | low    (gifski Q100 / Q95 / Q85)
     "speed": "medium",       # fast | medium | slow
     "save_to": "same",       # same | ask
     "autoplay": "0",         # T35; T103: off by default (neutral defaults, principle 1)
