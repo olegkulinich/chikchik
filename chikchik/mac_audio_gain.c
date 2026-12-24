@@ -9,11 +9,17 @@
 // A registration cookie is never a pointer into storage owned by an AudioUnit.
 static atomic_uintptr_t active;
 static atomic_uint rate, layout, gate, ack;
-static atomic_bool paused;
+static atomic_bool enabled, paused;
 static atomic_flag processing = ATOMIC_FLAG_INIT;
 static uintptr_t seen;
 static unsigned epoch, length, step, left;
 static float last[8], tail[8];
+
+// libmpv links this library even in fallback mode. Only register a render
+// callback if the player successfully bound all gain controls before playback.
+void e71_enable(void) {
+    atomic_store(&enabled, 1);
+}
 
 int e71_active(void) {
     return atomic_load(&active) != 0;
@@ -235,7 +241,9 @@ OSStatus AudioOutputUnitStart(AudioUnit u) {
     }
     pthread_mutex_lock(&control);
     detach();
-    attach(u);
+    if (atomic_load(&enabled)) {
+        attach(u);
+    }
     OSStatus r = startUnit(u);
     if (r) {
         detach();

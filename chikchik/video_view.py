@@ -175,6 +175,7 @@ class VideoView(VideoSurface):
             self._audio_load = None
             self._audio_gain_lib = mac_audio.load()
             self._audio_gated = False
+            self._audio_toggle_on_load = False
             self._audio_pending_play = False
             self._audio_restore_play = False
             self._audio_skip_unpause = False
@@ -923,6 +924,9 @@ class VideoView(VideoSurface):
         global defaults."""
         if USE_IOSURFACE:
             self._audio_restore_play = False
+            if self._audio_gated and self._audio_toggle_on_load:
+                autoplay = not autoplay
+                self._audio_toggle_on_load = False
             if self._audio_gated and self._preloaded is not None:
                 self.cancel_preload()
             self._audio_skip_unpause = (
@@ -1248,6 +1252,7 @@ class VideoView(VideoSurface):
         self._audio_swap = object()
         self._audio_entry = None
         self._audio_load = load
+        self._audio_toggle_on_load = False
         self._audio_pending_play = False
         self._audio_restore_play = restore_play
         self._audio_gated = True
@@ -1280,17 +1285,7 @@ class VideoView(VideoSurface):
                 and not gain.closed() and time.monotonic() < self._audio_fade_deadline):
             return
         self._audio_swap_timer.stop()
-        load, self._audio_load = self._audio_load, None
-        token = self._audio_swap
-        # Freeze the outgoing IOSurface at its current size before load() resets zoom.
-        self.hold_layer_frame(True)
-        self._audio_timeout.start()
-        try:
-            if not load():
-                self._finish_audio_swap(token)
-        except Exception:
-            self._finish_audio_swap(token)
-            raise
+        self._submit_audio_load()
 
     def _expire_audio_swap(self) -> None:
         if self._audio_gated:
@@ -1319,14 +1314,18 @@ class VideoView(VideoSurface):
         if load is None:
             return
         token = self._audio_swap
-        self._set_audio_gain(0.0)
+        if not self._audio_gated:
+            self._set_audio_gain(0.0)
         # The replacement token also identifies the incoming picture, even
         # for a muted or paused clip. Freeze before load() resets the zoom.
         self.hold_layer_frame(True)
-        self._audio_timeout.start()
         try:
             if not load():
                 self._finish_audio_swap(token)
+            elif token is self._audio_swap:
+                # The early fade runs before synchronous probing. Only time mpv's
+                # restart, and never arm a timer for a cancelled or superseded load.
+                self._audio_timeout.start()
         except Exception:
             self._finish_audio_swap(token)
             raise
@@ -1348,6 +1347,7 @@ class VideoView(VideoSurface):
         self._audio_swap_timer.stop()
         self._audio_timeout.stop()
         self._audio_swap = self._audio_entry = self._audio_load = None
+        self._audio_toggle_on_load = False
         self._audio_gated = self._audio_pending_play = self._audio_restore_play = False
         self.hold_layer_frame(False)
         if self._audio_gain_lib is not None:
@@ -1413,8 +1413,13 @@ class VideoView(VideoSurface):
     def toggle_pause(self) -> None:
         if not self.has_video:
             return
-        if USE_IOSURFACE and self._audio_gated and self._audio_load is None:
-            self._audio_pending_play = not self._audio_pending_play
+        if USE_IOSURFACE and self._audio_gated:
+            if self._audio_load is not None:
+                # Autoplay is read in load() after the fade. Count toggles against
+                # the incoming clip's setting without pausing the outgoing clip.
+                self._audio_toggle_on_load = not self._audio_toggle_on_load
+            else:
+                self._audio_pending_play = not self._audio_pending_play
             return
         paused = bool(self._state.get("pause"))
         if paused and self._state.get("eof-reached"):
@@ -1471,6 +1476,7 @@ class VideoView(VideoSurface):
             self._audio_fade.stop()
             self._audio_timeout.stop()
             self._audio_swap = self._audio_entry = self._audio_load = None
+            self._audio_toggle_on_load = False
             self._audio_gated = self._audio_pending_play = self._audio_restore_play = False
             self.hold_layer_frame(False)
             if self._audio_gain_lib is not None:

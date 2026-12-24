@@ -62,6 +62,13 @@ def load() -> MacAudioGain | None:
         available.restype = ct.c_int
         if not available():
             return None
-        return MacAudioGain(lib)
+        gain = MacAudioGain(lib)
+        # Opt in once per process, before the first loadfile. The linked
+        # wrapper otherwise leaves all PCM untouched, including cold starts.
+        enable = lib.e71_enable
+        enable.argtypes = []
+        enable.restype = None
+        enable()
+        return gain
     except (OSError, AttributeError):
         return None
