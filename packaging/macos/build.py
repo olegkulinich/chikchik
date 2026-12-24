@@ -145,6 +145,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mpv-prefix", type=Path, default=Path("/opt/homebrew/opt/mpv"))
     parser.add_argument("--ffmpeg-prefix", type=Path, default=Path("/opt/homebrew/opt/ffmpeg"))
+    parser.add_argument("--playback-ffmpeg-prefix", type=Path, default=Path("/opt/homebrew/opt/ffmpeg"),
+                        help="shared FFmpeg used by libmpv, separate from the static export tools")
     parser.add_argument("--media-notices", type=Path, help="license and source notices for custom media builds")
     parser.add_argument("--identity", default="-", help="codesign identity (default: ad hoc)")
     args = parser.parse_args()
@@ -159,10 +161,17 @@ def main():
         raise SystemExit(f"{mpv}: expected direct linkage to {AUDIO_UNIT_FRAMEWORK}")
     header = required(mpv.parent.parent / "include" / "mpv" / "client.h")
     WORK.mkdir(parents=True, exist_ok=True)
+    playback = args.playback_ffmpeg_prefix.resolve()
+    av_libs = [required(playback / "lib" / f"lib{name}.dylib")
+               for name in ("avformat", "avcodec", "avutil")]
     renderer = WORK / "chikchik-render.dylib"
-    run("xcrun", "clang++", "-std=c++17", "-arch", "arm64", "-mmacosx-version-min=11.0",
+    run("xcrun", "clang++", "-std=c++17", "-arch", "arm64", "-mmacosx-version-min=15.0",
         "-O2", "-dynamiclib", "-fobjc-arc", "-Wno-deprecated-declarations",
-        "-I", header.parents[1], ROOT / "chikchik" / "mac_iosurface.mm", mpv,
+        "-I", header.parents[1], "-I", playback / "include",
+        ROOT / "chikchik" / "mac_iosurface.mm", ROOT / "chikchik" / "mac_playback.mm", mpv,
+        *av_libs,
+        "-framework", "AVFoundation", "-framework", "VideoToolbox",
+        "-framework", "CoreVideo", "-framework", "CoreMedia",
         "-framework", "AppKit", "-framework", "Foundation", "-framework", "CoreGraphics",
         "-framework", "IOSurface", "-framework", "OpenGL", "-framework", "QuartzCore",
         "-o", renderer)

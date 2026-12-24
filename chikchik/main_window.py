@@ -105,8 +105,12 @@ from .backend import (
 from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_ALIASES, MENU_SHORTCUTS, SCALE_HOTKEYS, SCALE_PRESETS, Config,
                     display_key)
 from .updates import UpdateChecker
-from .video_view import VideoView
 from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
+if USE_IOSURFACE:
+    from .mac_playback import MacVideoView as VideoView
+else:
+    from .video_view import VideoView
+
 from .widgets import (
     FieldGroup,
     _FieldEdit,
@@ -1425,6 +1429,9 @@ class MainWindow(QMainWindow):
                         return intra_threads_option()
                     if MAC_DIRECT_HEVC or MAC_DIRECT_PRORES:          # Wait for the codec before choosing the decoder.
                         return None
+                if USE_IOSURFACE and self.video.supports_native(self._preload, info):
+                    # Open the audio-only entry together with its video worker.
+                    return None
                 return decoder_options(info)
 
             self.video.preload(self._preload_sequence_url if sequence else self._preload,
@@ -2260,7 +2267,10 @@ class MainWindow(QMainWindow):
             self._jkl_tick_timer().start()
         else:
             self.video.set_speed(steps[0][0])
-            self.video.play()
+            # Native playback already changed rate in place. A second play()
+            # would seek back to the keyframe and decode the same GOP again.
+            if not (USE_IOSURFACE and self.video.native_video and self.video.playing):
+                self.video.play()
         self._jkl_next_step()
         self._jkl_show()
 
@@ -2305,7 +2315,10 @@ class MainWindow(QMainWindow):
         pos = max(0.0, pos)
         if pos != state["pos"]:                          # at 0 (no loop): nothing to send
             state["pos"] = pos
-            self.video.seek(pos, True)
+            if USE_IOSURFACE and self.video.native_video:
+                self.video.reverse_preview(pos)
+            else:
+                self.video.seek(pos, True)
 
     def _jkl_end(self, resume: bool = True) -> None:
         """Release: the frame on screen stays; it was playing → plays on forward at 1×.
@@ -2320,6 +2333,16 @@ class MainWindow(QMainWindow):
         self.toast.hide()
         play_on = resume and state["was_playing"]
         forward = state["mode"] != "seek"
+        if USE_IOSURFACE and self.video.native_video and forward and self.video.at_end:
+            # The audio clock can trail the visible picture by seconds at 16x.
+            self.video.pause()
+            self.video.set_speed(1.0)
+            self.video.set_mute(self._muted)
+            return
+        if USE_IOSURFACE and self.video.native_video and not self.video.at_end:
+            if self._pin_picture(resume=play_on) is not None:
+                self.video.end_shuttle(forward, play_on, self._muted)
+                return
         if forward:
             self.video.pause()
         else:
@@ -2791,7 +2814,8 @@ class MainWindow(QMainWindow):
                         frame_duration=info.frame_duration,
                         sequence_fps=info.fps if sequence is not None else None,
                         decoder=decoder_options(info),                      # E4
-                        replacement_image=replacement_image)
+                        replacement_image=replacement_image,
+                        **({"media_info": info} if USE_IOSURFACE else {}))
         startup_log.mark("video.load returned")
         if keep is None:
             start_format = self.config.start_format()                      # T25
@@ -2960,6 +2984,13 @@ class MainWindow(QMainWindow):
     def _timeline_seek(self, t: float, final: bool) -> None:
         """Playhead/time field follow every move; mpv seeks through its queue
         (one in flight, latest wins — never waits in the GUI thread); release → exact."""
+        if final and self._kf_drag and USE_IOSURFACE and self.video.native_video:
+            picture = self._pin_picture()
+            if picture is None:
+                self._kf_drag = False
+            else:
+                t = picture
+                self.video._queue_seek((t, True))
         t = self._snap(t)
         self.timeline.show_position(t)
         self.time_field.setText(self._fmt(t))
@@ -3061,7 +3092,18 @@ class MainWindow(QMainWindow):
         self.time_field.setText(self._fmt(position))
         self._nudge_target, self._nudge_stamp = position, time.monotonic()
 
+    def _pin_picture(self, resume=False):
+        picture = self.video.pin_picture(resume)
+        if picture is not None:
+            self.timeline.show_position(picture)
+            self.time_field.setText(self._fmt(picture))
+            self._nudge_target, self._nudge_stamp = picture, time.monotonic()
+        return picture
+
     def _scrub_rest(self) -> None:
+        if USE_IOSURFACE and self.video.native_video and self._kf_drag and self._scrub_active:
+            self._pin_picture()
+            return
         if self._scrub_t is not None and self.timeline.is_dragging():
             self._follow_picture()
 
