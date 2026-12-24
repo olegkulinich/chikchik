@@ -16,6 +16,7 @@ WORK = ROOT / "build" / "macos"
 DIST = ROOT / "dist" / "macos"
 NAME = "ChikChik"
 MAX_DEPLOYMENT_TARGET = (15, 0)
+AUDIO_UNIT_FRAMEWORK = "/System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit"
 
 
 def run(*arguments, capture=False, env=None):
@@ -35,10 +36,10 @@ def deployment_targets(load_commands):
         yield (major, minor, *patch) if any(patch) else (major, minor)
 
 
-def check_media_inputs(mpv, media_tools):
+def check_media_inputs(mpv, media_tools, playback_libs):
     maximum = ".".join(map(str, MAX_DEPLOYMENT_TARGET))
     errors = []
-    for binary in (mpv, *media_tools):
+    for binary in (mpv, *media_tools, *playback_libs):
         commands = run("otool", "-arch", "arm64", "-l", binary, capture=True)
         for deployment in deployment_targets(commands):
             if deployment > MAX_DEPLOYMENT_TARGET:
@@ -164,6 +165,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mpv-prefix", type=Path, default=Path("/opt/homebrew/opt/mpv"))
     parser.add_argument("--ffmpeg-prefix", type=Path, default=Path("/opt/homebrew/opt/ffmpeg"))
+    parser.add_argument("--playback-ffmpeg-prefix", type=Path, default=Path("/opt/homebrew/opt/ffmpeg"),
+                        help="shared FFmpeg used by libmpv, separate from the static export tools")
     parser.add_argument("--media-notices", type=Path, help="license and source notices for custom media builds")
     parser.add_argument("--identity", default="-", help="codesign identity (default: ad hoc)")
     args = parser.parse_args()
@@ -173,17 +176,40 @@ def main():
     mpv = required(args.mpv_prefix.resolve() / "lib" / "libmpv.2.dylib")
     ffmpeg = args.ffmpeg_prefix.resolve()
     media_tools = [required(ffmpeg / "bin" / name) for name in ("ffmpeg", "ffprobe")]
-    gifski = required(ROOT / "gifski" / "gifski")
-    check_media_inputs(mpv, [*media_tools, gifski])
+    dependencies = run("otool", "-arch", "arm64", "-L", mpv, capture=True)
+    if AUDIO_UNIT_FRAMEWORK not in dependencies:
+        raise SystemExit(f"{mpv}: expected direct linkage to {AUDIO_UNIT_FRAMEWORK}")
     header = required(mpv.parent.parent / "include" / "mpv" / "client.h")
     WORK.mkdir(parents=True, exist_ok=True)
+    playback = args.playback_ffmpeg_prefix.resolve()
+    av_libs = [required(playback / "lib" / f"lib{name}.dylib")
+               for name in ("avformat", "avcodec", "avutil")]
+    gifski = required(ROOT / "gifski" / "gifski")
+    check_media_inputs(mpv, [*media_tools, gifski], av_libs)
+    # Match the versioned install names, even when both prefixes use symlinks.
+    linked = {Path(line.split(" (compatibility version")[0].strip()).name
+              for line in dependencies.splitlines()[1:]}
+    for lib in av_libs:
+        name = Path(run("otool", "-arch", "arm64", "-D", lib, capture=True).strip().splitlines()[-1]).name
+        if name not in linked:
+            raise SystemExit(f"{mpv}: expected playback dependency {name} from {playback}")
     renderer = WORK / "chikchik-render.dylib"
-    run("xcrun", "clang++", "-std=c++17", "-arch", "arm64", "-mmacosx-version-min=11.0",
+    run("xcrun", "clang++", "-std=c++17", "-arch", "arm64", "-mmacosx-version-min=15.0",
         "-O2", "-dynamiclib", "-fobjc-arc", "-Wno-deprecated-declarations",
-        "-I", header.parents[1], ROOT / "chikchik" / "mac_iosurface.mm", mpv,
+        "-I", header.parents[1], "-I", playback / "include",
+        ROOT / "chikchik" / "mac_iosurface.mm", ROOT / "chikchik" / "mac_playback.mm", mpv,
+        *av_libs,
+        "-framework", "AVFoundation", "-framework", "VideoToolbox",
+        "-framework", "CoreVideo", "-framework", "CoreMedia",
         "-framework", "AppKit", "-framework", "Foundation", "-framework", "CoreGraphics",
         "-framework", "IOSurface", "-framework", "OpenGL", "-framework", "QuartzCore",
         "-o", renderer)
+    audio = WORK / "chikchik-audio.dylib"
+    run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=11.0",
+        "-O3", "-dynamiclib", ROOT / "chikchik" / "mac_audio_gain.c",
+        "-install_name", "@loader_path/chikchik-audio.dylib",
+        "-Wl,-reexport_framework,AudioUnit", "-framework", "AudioToolbox",
+        "-o", audio)
 
     command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--windowed", "--noupx",
                "--name", NAME, "--target-architecture", "arm64",
@@ -193,8 +219,8 @@ def main():
                "--icon", ROOT / "assets" / "icons" / "icon.icns"]
     if args.identity != "-":
         command.extend(["--codesign-identity", args.identity])
-    for binary, destination in [(mpv, "."), (renderer, "."), (gifski, "gifski"),
-                                *((tool, "ffmpeg") for tool in media_tools)]:
+    for binary, destination in [(mpv, "."), (renderer, "."), (audio, "."),
+                                (gifski, "gifski"), *((tool, "ffmpeg") for tool in media_tools)]:
         command.extend(["--add-binary", f"{binary}:{destination}"])
     for source, destination in [("assets/fonts", "fonts"), ("assets/icons/v2", "icons/v2"),
                                 ("assets/icons/icon.ico", "."), ("LICENSE", "licenses"),
@@ -209,6 +235,13 @@ def main():
 
     bundle = DIST / f"{NAME}.app"
     contents = bundle / "Contents"
+    bundled_mpv = required(contents / "Frameworks" / "libmpv.2.dylib")
+    bundled_audio = required(contents / "Frameworks" / "chikchik-audio.dylib")
+    bundled_mpv.chmod(bundled_mpv.stat().st_mode | 0o200)
+    run("install_name_tool", "-change", AUDIO_UNIT_FRAMEWORK,
+        "@loader_path/chikchik-audio.dylib", bundled_mpv)
+    if "@loader_path/chikchik-audio.dylib" not in run("otool", "-arch", "arm64", "-L", bundled_mpv, capture=True):
+        raise SystemExit(f"{bundled_mpv}: failed to link @loader_path/chikchik-audio.dylib")
     minimum = inspect_binaries(contents)
     record_dependencies(contents / "Resources" / "licenses", args.media_notices)
     plist = contents / "Info.plist"
@@ -226,6 +259,8 @@ def main():
     plist.write_bytes(plistlib.dumps(metadata))
 
     flags = ["--options", "runtime", "--timestamp"] if args.identity != "-" else []
+    for binary in (bundled_audio, bundled_mpv):
+        run("codesign", "--force", "--sign", args.identity, *flags, binary)
     run("codesign", "--force", "--sign", args.identity, *flags, bundle)
     run("codesign", "--verify", "--deep", "--strict", bundle)
     clean_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}

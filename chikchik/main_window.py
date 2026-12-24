@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from . import early_probe
 from . import perf_log
 from . import mac_fs_trace as fs_trace
 from . import startup_log
@@ -81,6 +82,7 @@ from .backend import (
     ExportJob,
     ExportWorker,
     MediaInfo,
+    Probe,
     SubtitleTrack,
     build_ffmpeg_command,
     build_frame_command,
@@ -105,8 +107,12 @@ from .backend import (
 from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_ALIASES, MENU_SHORTCUTS, SCALE_HOTKEYS, SCALE_PRESETS, Config,
                     display_key)
 from .updates import UpdateChecker
-from .video_view import VideoView
 from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
+if USE_IOSURFACE:
+    from .mac_playback import MacVideoView as VideoView
+else:
+    from .video_view import VideoView
+
 from .widgets import (
     FieldGroup,
     _FieldEdit,
@@ -774,9 +780,12 @@ class _WindowCaptionButton(QPushButton):
 class _WindowTitle(QWidget):
     """V2 top toolbar, with room for the system caption buttons."""
 
+    CONTENT_HEIGHT = 32
+    HEIGHT = CONTENT_HEIGHT + 1  # 32 px controls + 1 px bottom divider above the video
+
     def __init__(self, window: MainWindow, trim: QPushButton, crop: QPushButton):
         super().__init__(window._central)
-        self.setFixedHeight(32)
+        self.setFixedHeight(self.HEIGHT)
         self.setObjectName("WindowTitle")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self._caption_lights = None
@@ -852,7 +861,7 @@ class _WindowTitle(QWidget):
         for i, control in enumerate(self._caption_buttons.values()):
             start = left + round(i * (right - left) / 3)
             end = left + round((i + 1) * (right - left) / 3)
-            control.setGeometry(start, 0, end - start, self.height())
+            control.setGeometry(start, 0, end - start, self.CONTENT_HEIGHT)
         fullscreen = window.isFullScreen()
         button = self._caption_buttons[win_frame.HTMAXBUTTON]
         label = "Exit Fullscreen" if fullscreen else "Restore" if window.isMaximized() else "Maximize"
@@ -875,7 +884,7 @@ class _WindowTitle(QWidget):
         has_caption = self._caption_lights is not None
         overlay_caption = has_caption and window._mac_v2_overlay_title()
         left = 82 if has_caption else theme.HGAP
-        center_y = self.height() // 2
+        center_y = self.CONTENT_HEIGHT // 2
         if has_caption:
             self._caption_lights.setVisible(overlay_caption)
             if overlay_caption:
@@ -939,7 +948,7 @@ class _WindowTitle(QWidget):
         if not after_native_resize and observer.in_live_resize():
             self._caption_alignment.start()
             return
-        observer.align_caption_buttons(self.mapTo(window, QPoint(0, self.height() // 2)).y())
+        observer.align_caption_buttons(self.mapTo(window, QPoint(0, self.CONTENT_HEIGHT // 2)).y())
 
     def align_caption_after_native_resize(self) -> None:
         self._align_native_caption(after_native_resize=True)
@@ -1187,6 +1196,9 @@ class MainWindow(QMainWindow):
         # core exists, while the rest of the UI is still being built.
         self._preload = preload
         self._probe = probe            # E4 (T97): its result picks the decoder if ready
+        self._pending_open: tuple[Path, Probe] | None = None
+        self._pending_open_fmt: str | None = None
+        self._pending_open_timer: QTimer | None = None
         self.source: Path | None = None
         self.info: MediaInfo | None = None
         self.audio: AudioTrack | None = None
@@ -1226,6 +1238,7 @@ class MainWindow(QMainWindow):
         # T22 fullscreen: panels float over the video and show on hover
         self._mpv_list: Path | None = None   # T36: mf:// frame list of the open sequence
         self._preload_list: tuple | None = None   # T96: (sequence, frame list) preloaded
+        self._early_audio_token = None
         self._ui_ready = False
         self._fullscreen = False
         self._mac_fullscreen_observer = None
@@ -1409,7 +1422,11 @@ class MainWindow(QMainWindow):
             self.video.set_mute(True)
         self.video.set_volume(self._volume())
         startup_log.mark("UI: VideoView (mpv core)")
-        if self._preload is not None:
+        preload_cloud = (
+            self._probe.is_cloud() if self._probe is not None
+            else early_probe.is_cloud_placeholder(self._preload)
+        ) if self._preload is not None else False
+        if self._preload is not None and not preload_cloud:
             probe = self._probe
             sequence = is_image(self._preload)
 
@@ -1421,6 +1438,9 @@ class MainWindow(QMainWindow):
                         return intra_threads_option()
                     if MAC_DIRECT_HEVC or MAC_DIRECT_PRORES:          # Wait for the codec before choosing the decoder.
                         return None
+                if USE_IOSURFACE and self.video.supports_native(self._preload, info):
+                    # Open the audio-only entry together with its video worker.
+                    return None
                 return decoder_options(info)
 
             self.video.preload(self._preload_sequence_url if sequence else self._preload,
@@ -2256,7 +2276,10 @@ class MainWindow(QMainWindow):
             self._jkl_tick_timer().start()
         else:
             self.video.set_speed(steps[0][0])
-            self.video.play()
+            # Native playback already changed rate in place. A second play()
+            # would seek back to the keyframe and decode the same GOP again.
+            if not (USE_IOSURFACE and self.video.native_video and self.video.playing):
+                self.video.play()
         self._jkl_next_step()
         self._jkl_show()
 
@@ -2301,7 +2324,10 @@ class MainWindow(QMainWindow):
         pos = max(0.0, pos)
         if pos != state["pos"]:                          # at 0 (no loop): nothing to send
             state["pos"] = pos
-            self.video.seek(pos, True)
+            if USE_IOSURFACE and self.video.native_video:
+                self.video.reverse_preview(pos)
+            else:
+                self.video.seek(pos, True)
 
     def _jkl_end(self, resume: bool = True) -> None:
         """Release: the frame on screen stays; it was playing → plays on forward at 1×.
@@ -2316,6 +2342,17 @@ class MainWindow(QMainWindow):
         self.toast.hide()
         play_on = resume and state["was_playing"]
         forward = state["mode"] != "seek"
+        if USE_IOSURFACE and self.video.native_video and forward and self.video.at_end:
+            # The audio clock can trail the visible picture by seconds at 16x.
+            self.video.pause()
+            self.video.set_speed(1.0)
+            self.video.set_mute(self._muted)
+            return
+        # Reverse preview leaves mpv at EOF until we seek to the displayed frame.
+        if USE_IOSURFACE and self.video.native_video:
+            if self._pin_picture(resume=play_on) is not None:
+                self.video.end_shuttle(forward, play_on, self._muted)
+                return
         if forward:
             self.video.pause()
         else:
@@ -2666,7 +2703,7 @@ class MainWindow(QMainWindow):
         listing it or when it has gaps (their black frame comes from the probe)."""
         probe = self._probe
         sequence = probe.sequence if probe is not None else None
-        if sequence is None or any(f is None for f in sequence.files):
+        if sequence is None or probe.is_cloud() or any(f is None for f in sequence.files):
             return None
         frames = mpv_list(sequence)
         self._preload_list = (sequence, frames)
@@ -2677,31 +2714,137 @@ class MainWindow(QMainWindow):
         """`probe` (E2, 55c): an ffprobe already running in a thread (`backend.Probe`)."""
         if self.worker is not None:
             return
+        if (USE_IOSURFACE and self.info is not None and self.audio is not None
+                and self.video.can_early_audio_fade()):
+            # Finish the outgoing CoreAudio PCM envelope before ffprobe or UI work.
+            def open_after_fade() -> bool:
+                token = self.video._audio_swap
+                self._early_audio_token = token
+                try:
+                    self._open_path_now(path, probe)
+                    return self._early_audio_token is None
+                finally:
+                    if self._early_audio_token is token:
+                        self._early_audio_token = None
+            self.video.fade_for_replacement(open_after_fade, outgoing_audio=True)
+            return
+        self._open_path_now(path, probe)
+
+    @staticmethod
+    def _format_open_error(exc: BaseException, path: Path) -> str:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return f"Timed out after {int(exc.timeout)} s while opening {path.name}."
+        return str(exc)
+
+    def _cancel_pending_open(self) -> None:
+        if self._pending_open_timer is not None:
+            self._pending_open_timer.stop()
+        pending, self._pending_open = self._pending_open, None
+        self._pending_open_fmt = None
+        if pending is not None:
+            pending[1].cancel()
+            if self.toast.isVisible() and self._toast_path is None:
+                self.toast.hide()
+
+    def _wait_for_cloud_probe(self, path: Path, probe: Probe | None) -> None:
+        # T151: Windows online-only cloud files (Dropbox/OneDrive) hydrate when ffprobe
+        # reads them. Keep the window responsive while waiting without the 30 s cap.
+        active = probe if probe is not None else Probe(path)
+        self._pending_open = (path, active)
+        self._toast_path = None
+        self.toast.show_message(f"Downloading {path.name}…", action=False, ms=600_000)
+        if self._pending_open_timer is None:
+            self._pending_open_timer = QTimer(self)
+            self._pending_open_timer.setInterval(50)
+            self._pending_open_timer.timeout.connect(self._poll_cloud_probe)
+        self._pending_open_timer.start()
+
+    def _poll_cloud_probe(self) -> None:
+        pending = self._pending_open
+        if pending is None:
+            if self._pending_open_timer is not None:
+                self._pending_open_timer.stop()
+            return
+        path, probe = pending
+        if not probe.done():
+            return
+        self._pending_open_timer.stop()
+        self._pending_open = None
+        pending_fmt, self._pending_open_fmt = self._pending_open_fmt, None
+        if self.toast.isVisible() and self._toast_path is None:
+            self.toast.hide()
+        if self.worker is not None:
+            return
+        try:
+            info = probe.result()
+            startup_log.mark("ffprobe result taken (cloud thread)")
+            if info.sequence is not None and abs(info.fps - self._sequence_fps()) > 0.0005:
+                info = with_fps(info, self._sequence_fps())
+        except Exception as exc:
+            startup_log.finish(f"open failed: {exc}")
+            self.video.cancel_preload()
+            self._error("Could not open video", self._format_open_error(exc, path))
+            return
+        self._open_info(path, info)
+        if pending_fmt is not None:
+            self.set_format(pending_fmt)
+
+    def _open_path_now(self, path: Path, probe=None) -> None:
+        if self.worker is not None:
+            return
+        self._cancel_pending_open()
         self._jkl_end()
         path = path.expanduser().resolve()
+        if probe is not None:
+            # Preserve sticky cloud-wait state even if the OS cleared the flag mid-probe,
+            # and cover mixed-availability sequences whose first frame is cloud-only.
+            if probe.wait_cloud_known() and not probe.done():
+                self._wait_for_cloud_probe(path, probe)
+                return
+        elif is_image(path):
+            sequence = find_sequence(path)
+            startup_log.mark(f"sequence found: {len(sequence.files)} frames")
+            if (early_probe.is_cloud_placeholder(path)
+                    or early_probe.is_cloud_placeholder(sequence.first_file)):
+                self._wait_for_cloud_probe(path, Probe(path, sequence=sequence, cloud=True))
+                return
+            try:
+                info = probe_sequence(sequence, self._sequence_fps(), cloud=False)
+                startup_log.mark("ffprobe done (sequence)")
+            except Exception as exc:
+                startup_log.finish(f"open failed: {exc}")
+                self.video.cancel_preload()
+                self._error("Could not open video", self._format_open_error(exc, path))
+                return
+            self._open_info(path, info)
+            return
+        elif early_probe.is_cloud_placeholder(path):
+            self._wait_for_cloud_probe(path, Probe(path, cloud=True))
+            return
         try:
             if probe is not None:
                 info = probe.result()
                 startup_log.mark("ffprobe result taken (thread)")
                 if info.sequence is not None and abs(info.fps - self._sequence_fps()) > 0.0005:
                     info = with_fps(info, self._sequence_fps())   # the thread probes at 25
-            elif is_image(path):                                   # T36: a frame → sequence
-                sequence = find_sequence(path)
-                startup_log.mark(f"sequence found: {len(sequence.files)} frames")
-                info = probe_sequence(sequence, self._sequence_fps())
-                startup_log.mark("ffprobe done (sequence)")
             else:
                 startup_log.mark("ffprobe start")
-                info = probe_media(path)
+                info = probe_media(path, cloud=False)
                 startup_log.mark("ffprobe done")
         except Exception as exc:
             startup_log.finish(f"open failed: {exc}")
             self.video.cancel_preload()                          # E2: it would keep playing
-            self._error("Could not open video", str(exc))
+            self._error("Could not open video", self._format_open_error(exc, path))
             return
         self._open_info(path, info)
 
     def _open_info(self, path: Path, info: MediaInfo, keep: dict | None = None) -> None:
+        if keep is None and self._early_audio_token is not None:
+            token, self._early_audio_token = self._early_audio_token, None
+            if token is self.video._audio_swap:
+                if not self._apply_open_info(path, info, keep):
+                    self.video._finish_audio_swap(token)
+            return
         if USE_D3D11:
             self.video.prepare_file_replacement(
                 lambda image: self._apply_open_info(path, info, keep, image))
@@ -2762,7 +2905,8 @@ class MainWindow(QMainWindow):
                         frame_duration=info.frame_duration,
                         sequence_fps=info.fps if sequence is not None else None,
                         decoder=decoder_options(info),                      # E4
-                        replacement_image=replacement_image)
+                        replacement_image=replacement_image,
+                        **({"media_info": info} if USE_IOSURFACE else {}))
         startup_log.mark("video.load returned")
         if keep is None:
             start_format = self.config.start_format()                      # T25
@@ -2931,6 +3075,13 @@ class MainWindow(QMainWindow):
     def _timeline_seek(self, t: float, final: bool) -> None:
         """Playhead/time field follow every move; mpv seeks through its queue
         (one in flight, latest wins — never waits in the GUI thread); release → exact."""
+        if final and self._kf_drag and USE_IOSURFACE and self.video.native_video:
+            picture = self._pin_picture()
+            if picture is None:
+                self._kf_drag = False
+            else:
+                t = picture
+                self.video._queue_seek((t, True))
         t = self._snap(t)
         self.timeline.show_position(t)
         self.time_field.setText(self._fmt(t))
@@ -3032,7 +3183,18 @@ class MainWindow(QMainWindow):
         self.time_field.setText(self._fmt(position))
         self._nudge_target, self._nudge_stamp = position, time.monotonic()
 
+    def _pin_picture(self, resume=False):
+        picture = self.video.pin_picture(resume)
+        if picture is not None:
+            self.timeline.show_position(picture)
+            self.time_field.setText(self._fmt(picture))
+            self._nudge_target, self._nudge_stamp = picture, time.monotonic()
+        return picture
+
     def _scrub_rest(self) -> None:
+        if USE_IOSURFACE and self.video.native_video and self._kf_drag and self._scrub_active:
+            self._pin_picture()
+            return
         if self._scrub_t is not None and self.timeline.is_dragging():
             self._follow_picture()
 
@@ -3869,6 +4031,8 @@ class MainWindow(QMainWindow):
     def set_format(self, fmt: str, explain: bool = False) -> None:
         if fmt not in FORMATS:
             return
+        if self._pending_open is not None and self.info is None:
+            self._pending_open_fmt = fmt
         if fmt == "copy" and self._needs_reencode() and not self._prores_original():
             if explain:      # T37: the hotkey must not fail silently
                 self.toast.show_message(
@@ -4825,7 +4989,7 @@ class MainWindow(QMainWindow):
         self.title_strip.setGeometry(area.x(), area.y(), area.width(), self.title_strip.HEIGHT)
         self.title_strip.raise_()
         if self._mac_v2_overlay_title():
-            geometry = QRect(area.x(), area.y(), area.width(), 32)
+            geometry = QRect(area.x(), area.y(), area.width(), self._window_title.height())
             if self._window_title.geometry() == geometry:
                 self._window_title._place_controls()
             else:
@@ -5974,7 +6138,16 @@ class MainWindow(QMainWindow):
             self._place_v2_tools()
 
     def _error(self, title: str, text: str) -> None:
+        if self._early_audio_token is not None:
+            self.video._finish_audio_swap(self._early_audio_token)
         box = QMessageBox(QMessageBox.Icon.NoIcon, title, text, QMessageBox.StandardButton.Ok, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        for label in box.findChildren(QLabel):
+            label.setWordWrap(True)
         box.exec()
 
     def dragEnterEvent(self, event) -> None:
@@ -5987,6 +6160,7 @@ class MainWindow(QMainWindow):
             self.open_path(Path(urls[0].toLocalFile()))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._cancel_pending_open()
         if sys.platform == "darwin":
             relative_drag.cancel()
         if self.worker is not None:
@@ -6016,6 +6190,7 @@ class MainWindow(QMainWindow):
         for popover in (self._settings_popover, self._hotkeys_popover):   # T56: not modal —
             if popover is not None:                                        # they'd keep the app alive
                 popover.close()
+        self._early_audio_token = None
         self._mac_poll_suspended = False
         self.poll.stop()
         self.video.finish_trackpad_swipe()
