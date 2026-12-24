@@ -16,6 +16,7 @@ WORK = ROOT / "build" / "macos"
 DIST = ROOT / "dist" / "macos"
 NAME = "ChikChik"
 MAX_DEPLOYMENT_TARGET = (15, 0)
+AUDIO_UNIT_FRAMEWORK = "/System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit"
 
 
 def run(*arguments, capture=False, env=None):
@@ -154,6 +155,8 @@ def main():
     ffmpeg = args.ffmpeg_prefix.resolve()
     media_tools = [required(ffmpeg / "bin" / name) for name in ("ffmpeg", "ffprobe")]
     check_media_inputs(mpv, media_tools)
+    if AUDIO_UNIT_FRAMEWORK not in run("otool", "-arch", "arm64", "-L", mpv, capture=True):
+        raise SystemExit(f"{mpv}: expected direct linkage to {AUDIO_UNIT_FRAMEWORK}")
     header = required(mpv.parent.parent / "include" / "mpv" / "client.h")
     WORK.mkdir(parents=True, exist_ok=True)
     renderer = WORK / "chikchik-render.dylib"
@@ -163,6 +166,12 @@ def main():
         "-framework", "AppKit", "-framework", "Foundation", "-framework", "CoreGraphics",
         "-framework", "IOSurface", "-framework", "OpenGL", "-framework", "QuartzCore",
         "-o", renderer)
+    audio = WORK / "chikchik-audio.dylib"
+    run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=11.0",
+        "-O3", "-dynamiclib", ROOT / "chikchik" / "mac_audio_gain.c",
+        "-install_name", "@loader_path/chikchik-audio.dylib",
+        "-Wl,-reexport_framework,AudioUnit", "-framework", "AudioToolbox",
+        "-o", audio)
 
     command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--windowed", "--noupx",
                "--name", NAME, "--target-architecture", "arm64",
@@ -172,7 +181,7 @@ def main():
                "--icon", ROOT / "assets" / "icons" / "icon.icns"]
     if args.identity != "-":
         command.extend(["--codesign-identity", args.identity])
-    for binary, destination in [(mpv, "."), (renderer, "."),
+    for binary, destination in [(mpv, "."), (renderer, "."), (audio, "."),
                                 *((tool, "ffmpeg") for tool in media_tools)]:
         command.extend(["--add-binary", f"{binary}:{destination}"])
     for source, destination in [("assets/fonts", "fonts"), ("assets/icons/v2", "icons/v2"),
@@ -187,6 +196,13 @@ def main():
 
     bundle = DIST / f"{NAME}.app"
     contents = bundle / "Contents"
+    bundled_mpv = required(contents / "Frameworks" / "libmpv.2.dylib")
+    bundled_audio = required(contents / "Frameworks" / "chikchik-audio.dylib")
+    bundled_mpv.chmod(bundled_mpv.stat().st_mode | 0o200)
+    run("install_name_tool", "-change", AUDIO_UNIT_FRAMEWORK,
+        "@loader_path/chikchik-audio.dylib", bundled_mpv)
+    if "@loader_path/chikchik-audio.dylib" not in run("otool", "-arch", "arm64", "-L", bundled_mpv, capture=True):
+        raise SystemExit(f"{bundled_mpv}: failed to link @loader_path/chikchik-audio.dylib")
     minimum = inspect_binaries(contents)
     record_dependencies(contents / "Resources" / "licenses", args.media_notices)
     plist = contents / "Info.plist"
@@ -204,6 +220,8 @@ def main():
     plist.write_bytes(plistlib.dumps(metadata))
 
     flags = ["--options", "runtime", "--timestamp"] if args.identity != "-" else []
+    for binary in (bundled_audio, bundled_mpv):
+        run("codesign", "--force", "--sign", args.identity, *flags, binary)
     run("codesign", "--force", "--sign", args.identity, *flags, bundle)
     run("codesign", "--verify", "--deep", "--strict", bundle)
     clean_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
