@@ -73,7 +73,7 @@ class CloudOpenTests(unittest.TestCase):
     def setUp(self) -> None:
         early_probe._reset()
         self._tmp = tempfile.TemporaryDirectory(prefix="chikchik_t151_test_")
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
 
     def tearDown(self) -> None:
         early_probe.cancel()
