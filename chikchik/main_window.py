@@ -1422,7 +1422,11 @@ class MainWindow(QMainWindow):
             self.video.set_mute(True)
         self.video.set_volume(self._volume())
         startup_log.mark("UI: VideoView (mpv core)")
-        if self._preload is not None and not early_probe.is_cloud_placeholder(self._preload):
+        preload_cloud = (
+            self._probe.is_cloud() if self._probe is not None
+            else early_probe.is_cloud_placeholder(self._preload)
+        ) if self._preload is not None else False
+        if self._preload is not None and not preload_cloud:
             probe = self._probe
             sequence = is_image(self._preload)
 
@@ -2699,7 +2703,7 @@ class MainWindow(QMainWindow):
         listing it or when it has gaps (their black frame comes from the probe)."""
         probe = self._probe
         sequence = probe.sequence if probe is not None else None
-        if sequence is None or any(f is None for f in sequence.files):
+        if sequence is None or probe.is_cloud() or any(f is None for f in sequence.files):
             return None
         frames = mpv_list(sequence)
         self._preload_list = (sequence, frames)
@@ -2791,8 +2795,31 @@ class MainWindow(QMainWindow):
         self._cancel_pending_open()
         self._jkl_end()
         path = path.expanduser().resolve()
-        if early_probe.is_cloud_placeholder(path) and (probe is None or not probe.done()):
-            self._wait_for_cloud_probe(path, probe)
+        if probe is not None:
+            # Preserve sticky cloud-wait state even if the OS cleared the flag mid-probe,
+            # and cover mixed-availability sequences whose first frame is cloud-only.
+            if probe.wait_cloud_known() and not probe.done():
+                self._wait_for_cloud_probe(path, probe)
+                return
+        elif is_image(path):
+            sequence = find_sequence(path)
+            startup_log.mark(f"sequence found: {len(sequence.files)} frames")
+            if (early_probe.is_cloud_placeholder(path)
+                    or early_probe.is_cloud_placeholder(sequence.first_file)):
+                self._wait_for_cloud_probe(path, Probe(path, sequence=sequence, cloud=True))
+                return
+            try:
+                info = probe_sequence(sequence, self._sequence_fps(), cloud=False)
+                startup_log.mark("ffprobe done (sequence)")
+            except Exception as exc:
+                startup_log.finish(f"open failed: {exc}")
+                self.video.cancel_preload()
+                self._error("Could not open video", self._format_open_error(exc, path))
+                return
+            self._open_info(path, info)
+            return
+        elif early_probe.is_cloud_placeholder(path):
+            self._wait_for_cloud_probe(path, Probe(path, cloud=True))
             return
         try:
             if probe is not None:
@@ -2800,14 +2827,9 @@ class MainWindow(QMainWindow):
                 startup_log.mark("ffprobe result taken (thread)")
                 if info.sequence is not None and abs(info.fps - self._sequence_fps()) > 0.0005:
                     info = with_fps(info, self._sequence_fps())   # the thread probes at 25
-            elif is_image(path):                                   # T36: a frame → sequence
-                sequence = find_sequence(path)
-                startup_log.mark(f"sequence found: {len(sequence.files)} frames")
-                info = probe_sequence(sequence, self._sequence_fps())
-                startup_log.mark("ffprobe done (sequence)")
             else:
                 startup_log.mark("ffprobe start")
-                info = probe_media(path)
+                info = probe_media(path, cloud=False)
                 startup_log.mark("ffprobe done")
         except Exception as exc:
             startup_log.finish(f"open failed: {exc}")

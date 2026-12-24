@@ -26,6 +26,7 @@ _lock = threading.Lock()
 _started = False
 _target_key: str | None = None
 _target_is_image = False
+_probe_cloud = False
 _active_proc = None
 _cancelled = False
 
@@ -121,6 +122,7 @@ def _scan_sequence(path: Path) -> tuple[tuple[Path | None, ...], int, str, int, 
 
 def _run(target: Path, is_image: bool) -> None:
     global _seq_result, _seq_error, _probe_key, _probe_kind, _probe_result, _probe_error
+    global _probe_cloud, _active_proc
     try:
         import subprocess
 
@@ -129,6 +131,10 @@ def _run(target: Path, is_image: bool) -> None:
             try:
                 raw = _scan_sequence(target)
                 _seq_result = raw
+                first_file = next(f for f in raw[0] if f is not None)
+                if is_cloud_placeholder(first_file):
+                    with _lock:
+                        _probe_cloud = True
                 startup_log.mark(f"early probe: sequence listed, {len(raw[0])} frames")
             except BaseException as exc:
                 _seq_error = exc
@@ -139,7 +145,6 @@ def _run(target: Path, is_image: bool) -> None:
             ffprobe = _find_ffprobe()
             if not ffprobe:
                 return
-            first_file = next(f for f in raw[0] if f is not None)
             _probe_key = _norm_path(first_file)
             _probe_kind = "image"
             command = [
@@ -165,9 +170,9 @@ def _run(target: Path, is_image: bool) -> None:
             ]
             done_mark = "early probe: ffprobe done"
 
-        global _active_proc
         probe_target = first_file if is_image else target
-        cloud = is_cloud_placeholder(probe_target)
+        with _lock:
+            cloud = _probe_cloud
         timeout = None if cloud else 30
         if cloud:
             startup_log.mark("early probe: cloud placeholder (waiting without 30 s limit)")
@@ -227,9 +232,21 @@ def cancel(path: Path | None = None) -> None:
             pass
 
 
+def is_cloud_probe(path: Path | str) -> bool:
+    """Return True if the early probe for `path` entered cloud-wait mode.
+
+    Sticky across the probe lifecycle even if the OS clears the cloud flag mid-probe.
+    """
+    with _lock:
+        if not _started or not _probe_cloud:
+            return False
+        key = _norm_path(Path(path))
+        return key == _target_key or key == _probe_key
+
+
 def start(argv: list[str] | None = None) -> bool:
     """Start the background ffprobe for the first CLI file (idempotent, Windows only)."""
-    global _started, _target_key, _target_is_image
+    global _started, _target_key, _target_is_image, _probe_cloud
     if sys.platform != "win32" or os.environ.get("QTC_EARLY_PROBE", "").strip() == "0":
         return False
     with _lock:
@@ -248,6 +265,7 @@ def start(argv: list[str] | None = None) -> bool:
         _started = True
         _target_key = key
         _target_is_image = is_image
+        _probe_cloud = is_cloud_placeholder(target)
     threading.Thread(target=_run, args=(target, is_image), name="early-ffprobe", daemon=True).start()
     startup_log.mark("early probe: thread started")
     return True
@@ -307,13 +325,14 @@ def take_image(path: Path):
 
 def _reset() -> None:
     """Reset module state (for tests only)."""
-    global _started, _target_key, _target_is_image, _active_proc, _cancelled
+    global _started, _target_key, _target_is_image, _probe_cloud, _active_proc, _cancelled
     global _seq_consumed, _seq_result, _seq_error
     global _probe_consumed, _probe_key, _probe_kind, _probe_result, _probe_error
     with _lock:
         _started = False
         _target_key = None
         _target_is_image = False
+        _probe_cloud = False
         _active_proc = None
         _cancelled = False
         _seq_done.clear()
