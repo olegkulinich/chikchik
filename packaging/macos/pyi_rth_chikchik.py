@@ -7,7 +7,6 @@ from pathlib import Path
 bundle = Path(sys._MEIPASS)
 os.environ.setdefault("QTC_MAC_IOSURFACE", "1")
 os.environ.setdefault("QTC_MAC_IOSURFACE_LIB", str(bundle / "chikchik-render.dylib"))
-os.environ.setdefault("QTC_MAC_AUDIO_LIB", str(bundle / "chikchik-audio.dylib"))
 
 _startup_log = None
 if os.environ.get("QTC_STARTUP_LOG", "").strip() not in ("", "0"):

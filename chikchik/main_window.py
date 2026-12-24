@@ -1229,7 +1229,6 @@ class MainWindow(QMainWindow):
         # T22 fullscreen: panels float over the video and show on hover
         self._mpv_list: Path | None = None   # T36: mf:// frame list of the open sequence
         self._preload_list: tuple | None = None   # T96: (sequence, frame list) preloaded
-        self._early_audio_token = None
         self._ui_ready = False
         self._fullscreen = False
         self._mac_fullscreen_observer = None
@@ -2681,25 +2680,6 @@ class MainWindow(QMainWindow):
         """`probe` (E2, 55c): an ffprobe already running in a thread (`backend.Probe`)."""
         if self.worker is not None:
             return
-        if (USE_IOSURFACE and self.info is not None and self.audio is not None
-                and self.video.can_early_audio_fade()):
-            # Finish the outgoing CoreAudio PCM envelope before ffprobe or UI work.
-            def open_after_fade() -> bool:
-                token = self.video._audio_swap
-                self._early_audio_token = token
-                try:
-                    self._open_path_now(path, probe)
-                    return self._early_audio_token is None
-                finally:
-                    if self._early_audio_token is token:
-                        self._early_audio_token = None
-            self.video.fade_for_replacement(open_after_fade, outgoing_audio=True)
-            return
-        self._open_path_now(path, probe)
-
-    def _open_path_now(self, path: Path, probe=None) -> None:
-        if self.worker is not None:
-            return
         self._jkl_end()
         path = path.expanduser().resolve()
         try:
@@ -2725,12 +2705,6 @@ class MainWindow(QMainWindow):
         self._open_info(path, info)
 
     def _open_info(self, path: Path, info: MediaInfo, keep: dict | None = None) -> None:
-        if keep is None and self._early_audio_token is not None:
-            token, self._early_audio_token = self._early_audio_token, None
-            if token is self.video._audio_swap:
-                if not self._apply_open_info(path, info, keep):
-                    self.video._finish_audio_swap(token)
-            return
         if USE_D3D11:
             self.video.prepare_file_replacement(
                 lambda image: self._apply_open_info(path, info, keep, image))
@@ -5996,8 +5970,6 @@ class MainWindow(QMainWindow):
             self._place_v2_tools()
 
     def _error(self, title: str, text: str) -> None:
-        if self._early_audio_token is not None:
-            self.video._finish_audio_swap(self._early_audio_token)
         box = QMessageBox(QMessageBox.Icon.NoIcon, title, text, QMessageBox.StandardButton.Ok, self)
         box.exec()
 
@@ -6040,7 +6012,6 @@ class MainWindow(QMainWindow):
         for popover in (self._settings_popover, self._hotkeys_popover):   # T56: not modal —
             if popover is not None:                                        # they'd keep the app alive
                 popover.close()
-        self._early_audio_token = None
         self._mac_poll_suspended = False
         self.poll.stop()
         self.video.finish_trackpad_swipe()

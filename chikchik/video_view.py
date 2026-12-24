@@ -20,7 +20,6 @@ elif USE_IOSURFACE:
 else:
     from PySide6.QtOpenGLWidgets import QOpenGLWidget as VideoSurface
 
-from . import mac_audio
 from . import mac_fs_trace as fs_trace
 from . import perf_log
 from . import startup_log
@@ -173,20 +172,12 @@ class VideoView(VideoSurface):
             self._last_audio_restart = None
             self._last_audio_end = None
             self._audio_load = None
-            self._audio_gain_lib = mac_audio.load()
-            self._audio_gated = False
-            self._audio_pending_play = False
-            self._audio_restore_play = False
-            self._audio_skip_unpause = False
-            self._audio_fade_deadline = 0.0
-            self._audio_swap_timer = QTimer(self, interval=1, timerType=Qt.TimerType.PreciseTimer)
-            self._audio_swap_timer.timeout.connect(self._check_audio_fade)
             self._audio_fade = QVariantAnimation(self)
             self._audio_fade.valueChanged.connect(self._set_audio_gain)
             self._audio_fade.finished.connect(self._submit_audio_load)
             self._audio_file_ready.connect(self._finish_audio_swap, Qt.ConnectionType.QueuedConnection)
             self._audio_timeout = QTimer(self, singleShot=True, interval=3000)
-            self._audio_timeout.timeout.connect(self._expire_audio_swap)
+            self._audio_timeout.timeout.connect(lambda: self._finish_audio_swap(self._audio_swap))
         self._render = None
         self._get_proc = None
         self._frame_ready.connect(self.update, Qt.ConnectionType.QueuedConnection)
@@ -836,14 +827,6 @@ class VideoView(VideoSurface):
 
     def _command(self, *args) -> None:
         """Fire-and-forget: never wait for the mpv core in the GUI thread."""
-        if USE_IOSURFACE and len(args) == 3 and args[:2] == ("set", "pause"):
-            if self._audio_gated:
-                # Load paused; queue unpause only after restart and PCM gate reopen.
-                self._audio_pending_play = args[2] == "no"
-                self._state["pause"] = True
-                args = ("set", "pause", "yes")
-            if self._audio_gain_lib is not None:
-                self._audio_gain_lib.set_pause(args[2] == "yes")
         try:
             self.player.command_async(*args)
         except Exception:
@@ -859,8 +842,6 @@ class VideoView(VideoSurface):
         it or None (a sequence whose frame list isn't ready — asked again in
         initializeGL, then given up). `decoder`: () -> decoder loadfile options, asked when
         the video starts."""
-        if USE_IOSURFACE and (self.has_video or self._audio_gated):
-            return
         self._preload_url = url if callable(url) else (lambda u=str(url): u)
         self._preload_decoder = decoder
         self._preload_waiting = True
@@ -921,61 +902,50 @@ class VideoView(VideoSurface):
         """`path` may be an mpv URL (T36: mf://@list for an image sequence). `decoder`
         (E4): per-file decoder loadfile options ("hwdec=no,vd-lavc-threads=4"), "" = the
         global defaults."""
-        if USE_IOSURFACE:
-            self._audio_restore_play = False
-            if self._audio_gated and self._preloaded is not None:
-                self.cancel_preload()
-            self._audio_skip_unpause = (
-                not self._audio_gated and self.has_video and not self.playing and autoplay
-            )
-        try:
-            if self._gesture in ("draw", "move", "resize"):
-                self._press = self._press_frame = self._draft = None
-                self._gesture = None
-            replacement = None
-            if USE_D3D11 and (replacement_image is not None or (
-                    self._first_frame_ready and self.has_video and self._scale is not None)
-                    or self._replacement_token is not None):
-                # The zoom reset can redraw the outgoing frame. Hide its HWND until the
-                # incoming file renders, using the viewport snapshot while it loads.
-                replacement = self.begin_replacement(replacement_image)
-            self.frame_size = frame_size
-            self.frame_duration_s = frame_duration
-            self.has_video = True
-            self.reset_zoom()                # T20: each file opens at fit
-            self._in_flight = self._pending = self._landed = None
-            self._resume_after = False
-            paused = not autoplay        # T35: off → the first frame, paused
-            self._state.update({"time-pos": None, "eof-reached": False, "pause": paused})
-            self._silence_timer.stop()
-            self._wake_audio()           # T93: a new file starts with the silence back on
-            kept = self._preloaded is not None and self._preloaded == str(path) \
-                and not self._preload_waiting
-            # E2 build 2 (2.2): all async, in order — a synchronous property set waits while
-            # the mpv core opens the (preloaded) file and froze the UI for ~200 ms.
-            self._set("pause", paused)       # before loadfile: mpv shows frame 1 and waits
-            if sequence_fps:
-                self._set("mf-fps", f"{sequence_fps:.6f}")
-            # T36: transparency on a checkerboard (export decides the rest)
-            self._set("alpha", "blend-tiles")    # mpv ≤ 0.37
-            self._set("background", "tiles")     # mpv ≥ 0.38
-            if kept:
-                startup_log.mark("mpv: preloaded file kept")       # E2: already loading
-                self.set_audio(aid)          # mpv was idle before the preload: plain sets hold
-                self.set_subtitle(sid)
-            else:
-                startup_log.mark(f"decoder: {decoder or 'default'}")
-                startup_log.mark("mpv: loadfile sent", once=True)
-                tracks = f"aid={aid if aid else 'no'},sid={sid if sid else 'no'}"
-                self._loadfile(str(path), tracks + (f",{decoder}" if decoder else ""), aid, sid,
-                               replacement=replacement)
-            self._preloaded = None
-            self._preload_waiting = False
-            self._set("pause", paused)
-            self.update()
-        finally:
-            if USE_IOSURFACE:
-                self._audio_skip_unpause = False
+        if self._gesture in ("draw", "move", "resize"):
+            self._press = self._press_frame = self._draft = None
+            self._gesture = None
+        replacement = None
+        if USE_D3D11 and (replacement_image is not None or (
+                self._first_frame_ready and self.has_video and self._scale is not None)
+                or self._replacement_token is not None):
+            # The zoom reset can redraw the outgoing frame. Hide its HWND until the
+            # incoming file renders, using the viewport snapshot while it loads.
+            replacement = self.begin_replacement(replacement_image)
+        self.frame_size = frame_size
+        self.frame_duration_s = frame_duration
+        self.has_video = True
+        self.reset_zoom()                # T20: each file opens at fit
+        self._in_flight = self._pending = self._landed = None
+        self._resume_after = False
+        paused = not autoplay        # T35: off → the first frame, paused
+        self._state.update({"time-pos": None, "eof-reached": False, "pause": paused})
+        self._silence_timer.stop()
+        self._wake_audio()           # T93: a new file starts with the silence back on
+        kept = self._preloaded is not None and self._preloaded == str(path) \
+            and not self._preload_waiting
+        # E2 build 2 (2.2): all async, in order — a synchronous property set waits while
+        # the mpv core opens the (preloaded) file and froze the UI for ~200 ms.
+        self._set("pause", paused)       # before loadfile: mpv shows frame 1 and waits
+        if sequence_fps:
+            self._set("mf-fps", f"{sequence_fps:.6f}")
+        # T36: transparency on a checkerboard (export decides the rest)
+        self._set("alpha", "blend-tiles")    # mpv ≤ 0.37
+        self._set("background", "tiles")     # mpv ≥ 0.38
+        if kept:
+            startup_log.mark("mpv: preloaded file kept")       # E2: already loading
+            self.set_audio(aid)          # mpv was idle before the preload: plain sets hold
+            self.set_subtitle(sid)
+        else:
+            startup_log.mark(f"decoder: {decoder or 'default'}")
+            startup_log.mark("mpv: loadfile sent", once=True)
+            tracks = f"aid={aid if aid else 'no'},sid={sid if sid else 'no'}"
+            self._loadfile(str(path), tracks + (f",{decoder}" if decoder else ""), aid, sid,
+                           replacement=replacement)
+        self._preloaded = None
+        self._preload_waiting = False
+        self._set("pause", paused)
+        self.update()
 
     _KEEP = object()        # preload: tracks stay as they are
 
@@ -992,13 +962,6 @@ class VideoView(VideoSurface):
 
         audio_swap = self._audio_swap
 
-        def bind_audio_entry(entry: int) -> None:
-            if audio_swap is None or audio_swap is not self._audio_swap:
-                return
-            self._audio_entry = (entry, audio_swap)
-            if entry in (self._last_audio_restart, self._last_audio_end):
-                self._audio_file_ready.emit(audio_swap)
-
         def track_replacement(error, data) -> None:         # mpv event thread
             entry = data.get("playlist_entry_id") if isinstance(data, dict) else None
             if replacement is not None:
@@ -1007,33 +970,14 @@ class VideoView(VideoSurface):
                 else:
                     self._replacement_ready.emit(replacement)
             if audio_swap is not None and audio_swap is self._audio_swap:
-                if error:
+                if error or entry is None or entry in (self._last_audio_restart, self._last_audio_end):
                     self._audio_file_ready.emit(audio_swap)
-                elif entry is not None:
-                    bind_audio_entry(entry)
                 else:
-                    # Older mpv replies omit playlist_entry_id; query the selected item in order.
-                    def selected(err, text) -> None:
-                        if audio_swap is not self._audio_swap:
-                            return
-                        if not err and isinstance(text, str):
-                            number, _, path = text.partition("|")
-                            if number.isdecimal() and path == url:
-                                bind_audio_entry(int(number))
-                                return
-                        self._audio_file_ready.emit(audio_swap)
-                    try:
-                        self.player.command_async(
-                            "expand-text", "${playlist/0/id}|${playlist/0/filename}",
-                            callback=selected)
-                    except Exception:
-                        self._audio_file_ready.emit(audio_swap)
+                    self._audio_entry = (entry, audio_swap)
 
         def reply(error, data) -> None:                     # mpv event thread
             if not error:
                 track_replacement(error, data)
-                return
-            if audio_swap is not None and audio_swap is not self._audio_swap:
                 return
             if replacement is None and audio_swap is None:
                 self._command("loadfile", url, "replace")
@@ -1057,10 +1001,6 @@ class VideoView(VideoSurface):
     def _set(self, name: str, value) -> None:
         """Async property/option set; an unknown name (renamed in this libmpv) only
         fails inside mpv, silently."""
-        if (USE_IOSURFACE and not self._audio_gated and self._audio_skip_unpause
-                and name == "pause" and not value):
-            self._audio_skip_unpause = False
-            return
         if isinstance(value, bool):
             value = "yes" if value else "no"
         self._command("set", name, str(value))
@@ -1072,12 +1012,7 @@ class VideoView(VideoSurface):
         self._set("sid", sid if sid else "no")
 
     def unload(self) -> None:
-        if USE_IOSURFACE:
-            self._audio_pending_play = False
-            self._audio_restore_play = False
         self._command("stop")
-        if USE_IOSURFACE:
-            self._finish_audio_swap(self._audio_swap)
 
     @property
     def time_pos(self) -> float | None:
@@ -1095,8 +1030,6 @@ class VideoView(VideoSurface):
     def playing(self) -> bool:
         if time.monotonic() < self._stepping_until:
             return False   # frame-step unpauses for one frame — not "playing" for the UI
-        if USE_IOSURFACE and self._audio_gated and self._audio_load is None:
-            return self.has_video and self._audio_pending_play and not self._state.get("eof-reached")
         return self.has_video and not self._state.get("pause") and not self._state.get("eof-reached")
 
     def seek(self, position: float, exact: bool = True) -> None:
@@ -1222,45 +1155,8 @@ class VideoView(VideoSurface):
             self._muted = on
         self._command("set", "mute", "yes" if on else "no")
 
-    def can_early_audio_fade(self) -> bool:
-        """True when the CoreAudio PCM gate can fade out before probing a replacement."""
-        return (USE_IOSURFACE and self._audio_gain_lib is not None
-                and self._audio_gain_lib.active()
-                and (self._audio_swap is None or self._audio_gated))
-
     def fade_for_replacement(self, load, *, outgoing_audio: bool) -> None:
         """Ramp across a file replacement while leaving mpv in charge of A/V timing."""
-        gain = self._audio_gain_lib
-        # No outgoing track means there is no AudioUnit to acknowledge a fade.
-        # Keep mpv at the requested volume; the incoming unit handles its own ramp.
-        use_pcm = bool(gain is not None and (gain.active() or not outgoing_audio))
-        if not self._audio_gated and (self._audio_swap is not None or not use_pcm):
-            self._fade_fallback_replacement(load, outgoing_audio=outgoing_audio)
-            return
-        restore_play = self._audio_gated and (
-            self._audio_pending_play if self._audio_load is None else self._audio_restore_play
-        )
-        self._audio_swap_timer.stop()
-        self._audio_timeout.stop()
-        self._audio_fade.stop()
-        if self._audio_gain != 1.0:
-            self._set_audio_gain(1.0)
-        self._audio_swap = object()
-        self._audio_entry = None
-        self._audio_load = load
-        self._audio_pending_play = False
-        self._audio_restore_play = restore_play
-        self._audio_gated = True
-        gain.gate(True)
-        self._audio_fade_deadline = time.monotonic() + 0.035
-        audible = (outgoing_audio and self._volume and not self._muted
-                   and self.playing and gain.active() and not gain.closed())
-        if audible:
-            self._audio_swap_timer.start()
-        else:
-            self._check_audio_fade(force=True)
-
-    def _fade_fallback_replacement(self, load, *, outgoing_audio: bool) -> None:
         self._audio_fade.stop()
         self._audio_timeout.stop()
         self._audio_swap = object()
@@ -1271,33 +1167,6 @@ class VideoView(VideoSurface):
             self._ramp_audio(0.0, 24)
         else:
             self._submit_audio_load()
-
-    def _check_audio_fade(self, force: bool = False) -> None:
-        if not self._audio_gated or self._audio_load is None:
-            return
-        gain = self._audio_gain_lib
-        if (not force and gain is not None and gain.active()
-                and not gain.closed() and time.monotonic() < self._audio_fade_deadline):
-            return
-        self._audio_swap_timer.stop()
-        load, self._audio_load = self._audio_load, None
-        token = self._audio_swap
-        # Freeze the outgoing IOSurface at its current size before load() resets zoom.
-        self.hold_layer_frame(True)
-        self._audio_timeout.start()
-        try:
-            if not load():
-                self._finish_audio_swap(token)
-        except Exception:
-            self._finish_audio_swap(token)
-            raise
-
-    def _expire_audio_swap(self) -> None:
-        if self._audio_gated:
-            self._command("stop")
-            self._audio_pending_play = False
-            self._audio_restore_play = False
-        self._finish_audio_swap(self._audio_swap)
 
     def _ramp_audio(self, gain: float, duration: int) -> None:
         with QSignalBlocker(self._audio_fade):
@@ -1318,43 +1187,21 @@ class VideoView(VideoSurface):
         load, self._audio_load = self._audio_load, None
         if load is None:
             return
-        token = self._audio_swap
         self._set_audio_gain(0.0)
         # The replacement token also identifies the incoming picture, even
         # for a muted or paused clip. Freeze before load() resets the zoom.
         self.hold_layer_frame(True)
         self._audio_timeout.start()
-        try:
-            if not load():
-                self._finish_audio_swap(token)
-        except Exception:
-            self._finish_audio_swap(token)
-            raise
+        if not load():
+            self._finish_audio_swap(self._audio_swap)
 
     def _finish_audio_swap(self, swap) -> None:
         if swap is None or swap is not self._audio_swap:
             return
-        if not self._audio_gated:
-            self._audio_timeout.stop()
-            self._audio_swap = self._audio_entry = None
-            self.hold_layer_frame(False)
-            self._ramp_audio(1.0, 40)
-            return
-        entry = self._audio_entry
-        entry_id = entry[0] if (entry is not None and entry[1] is swap) else None
-        resume = (self._audio_pending_play and entry_id is not None
-                  and entry_id == self._playing_entry and entry_id != self._last_audio_end)
-        restore_play = self._audio_restore_play and entry_id is None
-        self._audio_swap_timer.stop()
         self._audio_timeout.stop()
-        self._audio_swap = self._audio_entry = self._audio_load = None
-        self._audio_gated = self._audio_pending_play = self._audio_restore_play = False
+        self._audio_swap = self._audio_entry = None
         self.hold_layer_frame(False)
-        if self._audio_gain_lib is not None:
-            self._audio_gain_lib.gate(False)
-        if resume or restore_play:
-            self._state["pause"] = False
-            self._set("pause", False)
+        self._ramp_audio(1.0, 40)
 
     def seek_relative(self, delta: float) -> None:
         self._command("seek", f"{delta:.6f}", "relative+exact")
@@ -1363,10 +1210,6 @@ class VideoView(VideoSurface):
     _resume_stage = ""
 
     def _set_pause(self, paused: bool) -> None:
-        if USE_IOSURFACE and self._audio_gated and self._audio_load is None:
-            self._resume_after = False
-            self._audio_pending_play = not paused
-            return
         if perf_log.resume.enabled:
             if not paused and self._state.get("pause"):
                 self._resume_t0 = time.perf_counter()
@@ -1412,9 +1255,6 @@ class VideoView(VideoSurface):
 
     def toggle_pause(self) -> None:
         if not self.has_video:
-            return
-        if USE_IOSURFACE and self._audio_gated and self._audio_load is None:
-            self._audio_pending_play = not self._audio_pending_play
             return
         paused = bool(self._state.get("pause"))
         if paused and self._state.get("eof-reached"):
@@ -1467,14 +1307,6 @@ class VideoView(VideoSurface):
 
     def shutdown(self) -> None:
         if USE_IOSURFACE:
-            self._audio_swap_timer.stop()
-            self._audio_fade.stop()
-            self._audio_timeout.stop()
-            self._audio_swap = self._audio_entry = self._audio_load = None
-            self._audio_gated = self._audio_pending_play = self._audio_restore_play = False
-            self.hold_layer_frame(False)
-            if self._audio_gain_lib is not None:
-                self._audio_gain_lib.gate(False)
             self.close_layer()
             self.player.terminate()
             return
