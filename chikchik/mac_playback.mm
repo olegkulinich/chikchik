@@ -63,7 +63,8 @@ struct NativePlayback {
     };
     std::shared_ptr<Metrics> stats = std::make_shared<Metrics>();
     std::mutex displayedLock;
-    std::vector<std::pair<uint32_t, int>> history;
+    // The loop tail can schedule 24 * 16 frames ahead. Keep IDs only.
+    std::deque<std::pair<uint32_t, int>> history;
     double position = 0, rate = 0;
     int cursor = -1, serial = 0;
     int first = 0, limit = 0;
@@ -678,8 +679,8 @@ struct NativePlayback {
         CFRelease(sample);
         if (auto surface = CVPixelBufferGetIOSurface(pixel)) {
             std::lock_guard guard(displayedLock);
-            if (history.size() >= 64)
-                history.erase(history.begin());
+            if (history.size() >= 512)
+                history.pop_front();
             history.emplace_back(IOSurfaceGetID(surface), index);
         }
         last = index;

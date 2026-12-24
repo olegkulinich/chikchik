@@ -178,6 +178,12 @@ class MacVideoView(VideoView):
 
     def _finish_audio_swap(self, swap):
         current = swap is not None and swap is self._audio_swap
+        # A failed native setup must replace the audio-only entry while PCM
+        # is still gated. Only retry a live replacement, never a stale token.
+        if (current and self.native_video and self._audio_gated and self._audio_load is None
+                and self._audio_entry == (self._playing_entry, swap)
+                and self._playing_entry != self._last_audio_end and self.native_info(0) < 0):
+            return self._restore_mpv()
         super()._finish_audio_swap(swap)
         if current and self.native_video:
             self.sync_audio()
@@ -335,6 +341,9 @@ class MacVideoView(VideoView):
             self.drop_pending_seek()
         self.set_speed(1.0)
         self.set_mute(muted)
+        # Space can arrive before mpv reports the seek away from EOF.
+        if not forward and self.at_end and self.held < self.clip_length - self.fd:
+            self._state["eof-reached"] = False
         self._queue_seek((self.held, True))
         if play_on:
             self.resume_after_seek()
@@ -412,6 +421,8 @@ class MacVideoView(VideoView):
             phase = self.wake_phase
             if event == 'error':
                 self.wake_phase = 'failed'
+                self._restore_mpv(resume=True)
+                return
             elif phase == 'reload' and event == 'ok':
                 self.wake_seek()
                 return

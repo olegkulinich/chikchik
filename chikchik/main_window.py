@@ -2339,7 +2339,8 @@ class MainWindow(QMainWindow):
             self.video.set_speed(1.0)
             self.video.set_mute(self._muted)
             return
-        if USE_IOSURFACE and self.video.native_video and not self.video.at_end:
+        # Reverse preview leaves mpv at EOF until we seek to the displayed frame.
+        if USE_IOSURFACE and self.video.native_video:
             if self._pin_picture(resume=play_on) is not None:
                 self.video.end_shuttle(forward, play_on, self._muted)
                 return
