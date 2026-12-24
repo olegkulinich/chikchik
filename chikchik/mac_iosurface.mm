@@ -661,6 +661,13 @@ extern "C" void chik_layer_hold_frame(void *pointer, bool hold)
     }
 }
 
+// Called on the UI thread. The renderer retains the parent for the
+// lifetime of the native playback session.
+extern "C" CALayer *chik_video_parent(void *pointer)
+{
+    return static_cast<Renderer *>(pointer)->video;
+}
+
 extern "C" void chik_layer_begin(void *pointer, bool atomicTransition)
 {
     auto &self = *static_cast<Renderer *>(pointer);
@@ -690,6 +697,9 @@ extern "C" void chik_layer_geometry(void *pointer, double x, double y, double w,
     const NSRect viewport = self.host.bounds;
     const NSRect backing = [self.host convertRectToBacking:NSMakeRect(x, y, w, h)];
     self.video.frame = CGRectMake(x, NSHeight(viewport) - y - h, w, h);
+    CALayer *first = self.video.sublayers.firstObject;
+    const bool nativeVideo = [first.name isEqualToString:@"ChikNativeVideo"];
+    if (nativeVideo) first.frame = self.video.bounds;
     self.updateCropShade();
     self.overlay.frame = viewport;
     self.cropOutline.frame = viewport;
@@ -702,11 +712,26 @@ extern "C" void chik_layer_geometry(void *pointer, double x, double y, double w,
         [CATransaction flush];
 
     // Publish the new size after the window and layer positions have been flushed.
-    const int width = visible ? std::max(1, (int)std::lround(NSWidth(backing))) : 0;
-    const int height = visible ? std::max(1, (int)std::lround(NSHeight(backing))) : 0;
+    // A pending mpv callback can bypass redraw. Disable GL allocation
+    // even at large zoom while the sample buffer layer owns the picture.
+    const bool renderGL = visible && !nativeVideo;
+    const int width = renderGL ? std::max(1, (int)std::lround(NSWidth(backing))) : 0;
+    const int height = renderGL ? std::max(1, (int)std::lround(NSHeight(backing))) : 0;
     std::unique_lock lock(self.mutex);
     const int prevWidth = self.geometry.width;
     const bool sizeChanged = (width != self.geometry.width || height != self.geometry.height);
+    if (nativeVideo) {
+        ++self.geometry.presentationEpoch;
+        self.hasVideoFrame = false;
+        self.revealOnPublish = false;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.video.contents = nil;
+        self.video.opacity = 1;
+        self.heldFrame.contents = nil;
+        self.heldFrame.hidden = YES;
+        [CATransaction commit];
+    }
     self.layerVisible = visible;
     self.geometry.width = width;
     self.geometry.height = height;
@@ -722,7 +747,7 @@ extern "C" void chik_layer_geometry(void *pointer, double x, double y, double w,
     self.transitioning = false;
     // Hiding the host clears the CA surface, not mpv's paused frame.
     // Cancellation already invalidates hasVideoFrame in seed_geometry(0, 0).
-    if (!visible) {
+    if (!renderGL) {
         self.redraw = false;
     } else if (!m4 || !wasHidden || sizeChanged || prevWidth <= 0 || invalidated) {
         self.redraw = true;

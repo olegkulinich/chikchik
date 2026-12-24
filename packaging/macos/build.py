@@ -36,10 +36,10 @@ def deployment_targets(load_commands):
         yield (major, minor, *patch) if any(patch) else (major, minor)
 
 
-def check_media_inputs(mpv, media_tools):
+def check_media_inputs(mpv, media_tools, playback_libs):
     maximum = ".".join(map(str, MAX_DEPLOYMENT_TARGET))
     errors = []
-    for binary in (mpv, *media_tools):
+    for binary in (mpv, *media_tools, *playback_libs):
         commands = run("otool", "-arch", "arm64", "-l", binary, capture=True)
         for deployment in deployment_targets(commands):
             if deployment > MAX_DEPLOYMENT_TARGET:
@@ -145,6 +145,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mpv-prefix", type=Path, default=Path("/opt/homebrew/opt/mpv"))
     parser.add_argument("--ffmpeg-prefix", type=Path, default=Path("/opt/homebrew/opt/ffmpeg"))
+    parser.add_argument("--playback-ffmpeg-prefix", type=Path, default=Path("/opt/homebrew/opt/ffmpeg"),
+                        help="shared FFmpeg used by libmpv, separate from the static export tools")
     parser.add_argument("--media-notices", type=Path, help="license and source notices for custom media builds")
     parser.add_argument("--identity", default="-", help="codesign identity (default: ad hoc)")
     args = parser.parse_args()
@@ -154,15 +156,30 @@ def main():
     mpv = required(args.mpv_prefix.resolve() / "lib" / "libmpv.2.dylib")
     ffmpeg = args.ffmpeg_prefix.resolve()
     media_tools = [required(ffmpeg / "bin" / name) for name in ("ffmpeg", "ffprobe")]
-    check_media_inputs(mpv, media_tools)
-    if AUDIO_UNIT_FRAMEWORK not in run("otool", "-arch", "arm64", "-L", mpv, capture=True):
+    dependencies = run("otool", "-arch", "arm64", "-L", mpv, capture=True)
+    if AUDIO_UNIT_FRAMEWORK not in dependencies:
         raise SystemExit(f"{mpv}: expected direct linkage to {AUDIO_UNIT_FRAMEWORK}")
     header = required(mpv.parent.parent / "include" / "mpv" / "client.h")
     WORK.mkdir(parents=True, exist_ok=True)
+    playback = args.playback_ffmpeg_prefix.resolve()
+    av_libs = [required(playback / "lib" / f"lib{name}.dylib")
+               for name in ("avformat", "avcodec", "avutil")]
+    check_media_inputs(mpv, media_tools, av_libs)
+    # Match the versioned install names, even when both prefixes use symlinks.
+    linked = {Path(line.split(" (compatibility version")[0].strip()).name
+              for line in dependencies.splitlines()[1:]}
+    for lib in av_libs:
+        name = Path(run("otool", "-arch", "arm64", "-D", lib, capture=True).strip().splitlines()[-1]).name
+        if name not in linked:
+            raise SystemExit(f"{mpv}: expected playback dependency {name} from {playback}")
     renderer = WORK / "chikchik-render.dylib"
-    run("xcrun", "clang++", "-std=c++17", "-arch", "arm64", "-mmacosx-version-min=11.0",
+    run("xcrun", "clang++", "-std=c++17", "-arch", "arm64", "-mmacosx-version-min=15.0",
         "-O2", "-dynamiclib", "-fobjc-arc", "-Wno-deprecated-declarations",
-        "-I", header.parents[1], ROOT / "chikchik" / "mac_iosurface.mm", mpv,
+        "-I", header.parents[1], "-I", playback / "include",
+        ROOT / "chikchik" / "mac_iosurface.mm", ROOT / "chikchik" / "mac_playback.mm", mpv,
+        *av_libs,
+        "-framework", "AVFoundation", "-framework", "VideoToolbox",
+        "-framework", "CoreVideo", "-framework", "CoreMedia",
         "-framework", "AppKit", "-framework", "Foundation", "-framework", "CoreGraphics",
         "-framework", "IOSurface", "-framework", "OpenGL", "-framework", "QuartzCore",
         "-o", renderer)
