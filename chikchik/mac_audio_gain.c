@@ -80,6 +80,7 @@ static OSStatus process(void *ctx, AudioUnitRenderActionFlags *flags,
         step = left = 0;
         memset(last, 0, sizeof last);
     }
+    unsigned step_in = step, left_in = left;
     epoch = g;
     unsigned end = silence ? 0 : n;
     // Only bridge transport silence. A silent passage in the soundtrack must not
@@ -153,7 +154,9 @@ static OSStatus process(void *ctx, AudioUnitRenderActionFlags *flags,
             }
         }
     }
-    if (down && !step && !left && id == atomic_load(&active)) {
+    // Acknowledge closure only on a pure-silence buffer after any fade-out or
+    // decay tail has already cleared the previous CoreAudio render cycle.
+    if (down && !step_in && !left_in && !step && !left && id == atomic_load(&active)) {
         atomic_store(&ack, g);
     }
     goto done;

@@ -1252,7 +1252,7 @@ class VideoView(VideoSurface):
         self._audio_restore_play = restore_play
         self._audio_gated = True
         gain.gate(True)
-        self._audio_fade_deadline = time.monotonic() + 0.035
+        self._audio_fade_deadline = time.monotonic() + 0.050
         audible = (outgoing_audio and self._volume and not self._muted
                    and self.playing and gain.active() and not gain.closed())
         if audible:
@@ -1474,7 +1474,8 @@ class VideoView(VideoSurface):
             self._audio_gated = self._audio_pending_play = self._audio_restore_play = False
             self.hold_layer_frame(False)
             if self._audio_gain_lib is not None:
-                self._audio_gain_lib.gate(False)
+                self._audio_gain_lib.set_pause(True)
+                self._audio_gain_lib.gate(True)
             self.close_layer()
             self.player.terminate()
             return

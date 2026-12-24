@@ -331,6 +331,9 @@ def _run(command: list[str], timeout: float = 30) -> subprocess.CompletedProcess
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        # macOS Python lacks POSIX_SPAWN_CLOSEFROM; default close_fds=True falls
+        # back to fork(), stalling CoreAudio's real-time render thread by 15-30 ms.
+        close_fds=sys.platform != "darwin",
         creationflags=CREATE_NO_WINDOW,
     )
 
