@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 bundle = Path(sys._MEIPASS)
+os.environ.setdefault("QTC_MAC_WARM", "both")
 os.environ.setdefault("QTC_MAC_IOSURFACE", "1")
 os.environ.setdefault("QTC_MAC_IOSURFACE_LIB", str(bundle / "chikchik-render.dylib"))
 os.environ.setdefault("QTC_MAC_AUDIO_LIB", str(bundle / "chikchik-audio.dylib"))

@@ -4,8 +4,8 @@ Runs on daemon threads during Python/Qt startup so `coreaudiod` HAL bootstrap an
 VideoToolbox XPC/ProRes decoder initialization overlap Qt and Finder boot instead
 of blocking `loadfile -> playback-restart`.
 
-Hidden switch `QTC_MAC_WARM` (default off until benchmarked):
-  0 / unset — off
+Hidden switch `QTC_MAC_WARM` (packaged macOS default: both):
+  0 — off
   audio     — CoreAudio HAL query + unstarted AUHAL initialize/dispose (never starts audio)
   vt        — VideoToolbox pro-decoder registration + held ProRes VTDecompressionSession
   both / 1  — audio + vt in parallel
