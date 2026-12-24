@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from . import early_probe
 from . import perf_log
 from . import mac_fs_trace as fs_trace
 from . import startup_log
@@ -81,6 +82,7 @@ from .backend import (
     ExportJob,
     ExportWorker,
     MediaInfo,
+    Probe,
     SubtitleTrack,
     build_ffmpeg_command,
     build_frame_command,
@@ -1194,6 +1196,9 @@ class MainWindow(QMainWindow):
         # core exists, while the rest of the UI is still being built.
         self._preload = preload
         self._probe = probe            # E4 (T97): its result picks the decoder if ready
+        self._pending_open: tuple[Path, Probe] | None = None
+        self._pending_open_fmt: str | None = None
+        self._pending_open_timer: QTimer | None = None
         self.source: Path | None = None
         self.info: MediaInfo | None = None
         self.audio: AudioTrack | None = None
@@ -1417,7 +1422,11 @@ class MainWindow(QMainWindow):
             self.video.set_mute(True)
         self.video.set_volume(self._volume())
         startup_log.mark("UI: VideoView (mpv core)")
-        if self._preload is not None:
+        preload_cloud = (
+            self._probe.is_cloud() if self._probe is not None
+            else early_probe.is_cloud_placeholder(self._preload)
+        ) if self._preload is not None else False
+        if self._preload is not None and not preload_cloud:
             probe = self._probe
             sequence = is_image(self._preload)
 
@@ -2694,7 +2703,7 @@ class MainWindow(QMainWindow):
         listing it or when it has gaps (their black frame comes from the probe)."""
         probe = self._probe
         sequence = probe.sequence if probe is not None else None
-        if sequence is None or any(f is None for f in sequence.files):
+        if sequence is None or probe.is_cloud() or any(f is None for f in sequence.files):
             return None
         frames = mpv_list(sequence)
         self._preload_list = (sequence, frames)
@@ -2721,30 +2730,111 @@ class MainWindow(QMainWindow):
             return
         self._open_path_now(path, probe)
 
+    @staticmethod
+    def _format_open_error(exc: BaseException, path: Path) -> str:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return f"Timed out after {int(exc.timeout)} s while opening {path.name}."
+        return str(exc)
+
+    def _cancel_pending_open(self) -> None:
+        if self._pending_open_timer is not None:
+            self._pending_open_timer.stop()
+        pending, self._pending_open = self._pending_open, None
+        self._pending_open_fmt = None
+        if pending is not None:
+            pending[1].cancel()
+            if self.toast.isVisible() and self._toast_path is None:
+                self.toast.hide()
+
+    def _wait_for_cloud_probe(self, path: Path, probe: Probe | None) -> None:
+        # T151: Windows online-only cloud files (Dropbox/OneDrive) hydrate when ffprobe
+        # reads them. Keep the window responsive while waiting without the 30 s cap.
+        active = probe if probe is not None else Probe(path)
+        self._pending_open = (path, active)
+        self._toast_path = None
+        self.toast.show_message(f"Downloading {path.name}…", action=False, ms=600_000)
+        if self._pending_open_timer is None:
+            self._pending_open_timer = QTimer(self)
+            self._pending_open_timer.setInterval(50)
+            self._pending_open_timer.timeout.connect(self._poll_cloud_probe)
+        self._pending_open_timer.start()
+
+    def _poll_cloud_probe(self) -> None:
+        pending = self._pending_open
+        if pending is None:
+            if self._pending_open_timer is not None:
+                self._pending_open_timer.stop()
+            return
+        path, probe = pending
+        if not probe.done():
+            return
+        self._pending_open_timer.stop()
+        self._pending_open = None
+        pending_fmt, self._pending_open_fmt = self._pending_open_fmt, None
+        if self.toast.isVisible() and self._toast_path is None:
+            self.toast.hide()
+        if self.worker is not None:
+            return
+        try:
+            info = probe.result()
+            startup_log.mark("ffprobe result taken (cloud thread)")
+            if info.sequence is not None and abs(info.fps - self._sequence_fps()) > 0.0005:
+                info = with_fps(info, self._sequence_fps())
+        except Exception as exc:
+            startup_log.finish(f"open failed: {exc}")
+            self.video.cancel_preload()
+            self._error("Could not open video", self._format_open_error(exc, path))
+            return
+        self._open_info(path, info)
+        if pending_fmt is not None:
+            self.set_format(pending_fmt)
+
     def _open_path_now(self, path: Path, probe=None) -> None:
         if self.worker is not None:
             return
+        self._cancel_pending_open()
         self._jkl_end()
         path = path.expanduser().resolve()
+        if probe is not None:
+            # Preserve sticky cloud-wait state even if the OS cleared the flag mid-probe,
+            # and cover mixed-availability sequences whose first frame is cloud-only.
+            if probe.wait_cloud_known() and not probe.done():
+                self._wait_for_cloud_probe(path, probe)
+                return
+        elif is_image(path):
+            sequence = find_sequence(path)
+            startup_log.mark(f"sequence found: {len(sequence.files)} frames")
+            if (early_probe.is_cloud_placeholder(path)
+                    or early_probe.is_cloud_placeholder(sequence.first_file)):
+                self._wait_for_cloud_probe(path, Probe(path, sequence=sequence, cloud=True))
+                return
+            try:
+                info = probe_sequence(sequence, self._sequence_fps(), cloud=False)
+                startup_log.mark("ffprobe done (sequence)")
+            except Exception as exc:
+                startup_log.finish(f"open failed: {exc}")
+                self.video.cancel_preload()
+                self._error("Could not open video", self._format_open_error(exc, path))
+                return
+            self._open_info(path, info)
+            return
+        elif early_probe.is_cloud_placeholder(path):
+            self._wait_for_cloud_probe(path, Probe(path, cloud=True))
+            return
         try:
             if probe is not None:
                 info = probe.result()
                 startup_log.mark("ffprobe result taken (thread)")
                 if info.sequence is not None and abs(info.fps - self._sequence_fps()) > 0.0005:
                     info = with_fps(info, self._sequence_fps())   # the thread probes at 25
-            elif is_image(path):                                   # T36: a frame → sequence
-                sequence = find_sequence(path)
-                startup_log.mark(f"sequence found: {len(sequence.files)} frames")
-                info = probe_sequence(sequence, self._sequence_fps())
-                startup_log.mark("ffprobe done (sequence)")
             else:
                 startup_log.mark("ffprobe start")
-                info = probe_media(path)
+                info = probe_media(path, cloud=False)
                 startup_log.mark("ffprobe done")
         except Exception as exc:
             startup_log.finish(f"open failed: {exc}")
             self.video.cancel_preload()                          # E2: it would keep playing
-            self._error("Could not open video", str(exc))
+            self._error("Could not open video", self._format_open_error(exc, path))
             return
         self._open_info(path, info)
 
@@ -3941,6 +4031,8 @@ class MainWindow(QMainWindow):
     def set_format(self, fmt: str, explain: bool = False) -> None:
         if fmt not in FORMATS:
             return
+        if self._pending_open is not None and self.info is None:
+            self._pending_open_fmt = fmt
         if fmt == "copy" and self._needs_reencode() and not self._prores_original():
             if explain:      # T37: the hotkey must not fail silently
                 self.toast.show_message(
@@ -6042,6 +6134,13 @@ class MainWindow(QMainWindow):
         if self._early_audio_token is not None:
             self.video._finish_audio_swap(self._early_audio_token)
         box = QMessageBox(QMessageBox.Icon.NoIcon, title, text, QMessageBox.StandardButton.Ok, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        for label in box.findChildren(QLabel):
+            label.setWordWrap(True)
         box.exec()
 
     def dragEnterEvent(self, event) -> None:
@@ -6054,6 +6153,7 @@ class MainWindow(QMainWindow):
             self.open_path(Path(urls[0].toLocalFile()))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._cancel_pending_open()
         if sys.platform == "darwin":
             relative_drag.cancel()
         if self.worker is not None:

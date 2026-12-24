@@ -322,20 +322,50 @@ def seconds(value: float) -> str:
     return f"{max(0.0, value):.6f}"
 
 
-def _run(command: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
-    return subprocess.run(
+def _timeout_error(command: list[str], exc: subprocess.TimeoutExpired) -> RuntimeError:
+    name = Path(command[-1]).name if command else "file"
+    return RuntimeError(f"Timed out after {int(exc.timeout)} s while reading {name}.")
+
+
+def _run(command: list[str], timeout: float | None = 30, on_process=None) -> subprocess.CompletedProcess:
+    # macOS Python lacks POSIX_SPAWN_CLOSEFROM; default close_fds=True falls
+    # back to fork(), stalling CoreAudio's real-time render thread by 15-30 ms.
+    close_fds = sys.platform != "darwin"
+    if on_process is None:
+        try:
+            return subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                close_fds=close_fds,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise _timeout_error(command, exc) from exc
+    proc = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
-        # macOS Python lacks POSIX_SPAWN_CLOSEFROM; default close_fds=True falls
-        # back to fork(), stalling CoreAudio's real-time render thread by 15-30 ms.
-        close_fds=sys.platform != "darwin",
+        close_fds=close_fds,
         creationflags=CREATE_NO_WINDOW,
     )
+    on_process(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.communicate()
+        raise _timeout_error(command, exc) from exc
+    finally:
+        on_process(None)
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def _float(value) -> float:
@@ -384,17 +414,23 @@ def ffmpeg_has_filter(name: str) -> bool:
 # --------------------------------------------------------------- probe
 
 
-def probe_media(path: Path, *, keyframes_first: bool = False) -> MediaInfo:
-    result = early_probe.take_media(path)
+def probe_media(path: Path, *, keyframes_first: bool = False, on_process=None,
+                cloud: bool | None = None) -> MediaInfo:
+    try:
+        result = early_probe.take_media(path)
+    except subprocess.TimeoutExpired as exc:
+        raise _timeout_error([str(path)], exc) from exc
     if result is not None:
         return _parse_media(result)
 
+    is_cloud = early_probe.is_cloud_placeholder(path) if cloud is None else cloud
+    timeout = None if is_cloud else 30
     command = [executable("ffprobe"), "-v", "error"]
     fields = ["-show_format", "-show_streams", "-of", "json", str(path)]
     if keyframes_first:
         # Some MP4s put many video packets before the first audio packet.
         # Keep the full stream scan but skip decoding inter frames during it.
-        quick = _run([*command, "-skip_frame:v", "nokey", *fields])
+        quick = _run([*command, "-skip_frame:v", "nokey", *fields], timeout=timeout, on_process=on_process)
         if not quick.returncode and not quick.stderr.strip():
             try:
                 info = _parse_media(quick)
@@ -405,7 +441,7 @@ def probe_media(path: Path, *, keyframes_first: bool = False) -> MediaInfo:
                 if (info.pix_fmt and info.codec != "unknown" and info.width > 0
                         and info.height > 0 and info.fps > 0):
                     return info
-    return _parse_media(_run([*command, *fields]))
+    return _parse_media(_run([*command, *fields], timeout=timeout, on_process=on_process))
 
 
 def _parse_media(result: subprocess.CompletedProcess) -> MediaInfo:
@@ -491,15 +527,22 @@ def _parse_media(result: subprocess.CompletedProcess) -> MediaInfo:
     )
 
 
-def probe_sequence(sequence: ImageSequence, fps: float = SEQUENCE_FPS) -> MediaInfo:
+def probe_sequence(sequence: ImageSequence, fps: float = SEQUENCE_FPS, on_process=None,
+                   cloud: bool | None = None) -> MediaInfo:
     """T36: size/pixel format from the first frame; length = frames / fps."""
-    result = early_probe.take_image(sequence.first_file)
+    try:
+        result = early_probe.take_image(sequence.first_file)
+    except subprocess.TimeoutExpired as exc:
+        raise _timeout_error([str(sequence.first_file)], exc) from exc
     if result is None:
+        is_cloud = (early_probe.is_cloud_placeholder(sequence.first_file)
+                    if cloud is None else cloud)
+        timeout = None if is_cloud else 30
         result = _run([
             executable("ffprobe"), "-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream=width,height,pix_fmt,codec_name", "-of", "json",
             str(sequence.first_file),
-        ])
+        ], timeout=timeout, on_process=on_process)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "FFprobe could not open the image")
     streams = json.loads(result.stdout).get("streams", [])
@@ -1155,36 +1198,94 @@ class Probe:
 
     `result()` waits for it (normally already finished) and re-raises its error."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, sequence: ImageSequence | None = None,
+                 cloud: bool | None = None):
         import threading
 
         self.path = path.expanduser().resolve()
         self._info: MediaInfo | None = None
         self._error: BaseException | None = None
+        self._lock = threading.Lock()
+        self._proc = None
+        self._cancelled = False
         # T96: the frame list, set by the thread before its ffprobe (a preload needs no
         # more than the list) — read without waiting via `sequence`.
-        self.sequence: ImageSequence | None = None
+        self.sequence: ImageSequence | None = sequence
+        # T151: sticky cloud-wait state across the probe lifecycle, even if the OS
+        # clears the cloud attribute while ffprobe is still running.
+        self._cloud = bool(cloud) or early_probe.is_cloud_probe(self.path) or early_probe.is_cloud_placeholder(self.path)
+        if sequence is not None and not self._cloud:
+            self._cloud = early_probe.is_cloud_placeholder(sequence.first_file)
+        self._cloud_known = threading.Event()
+        if not is_image(self.path) or sequence is not None or self._cloud:
+            self._cloud_known.set()
         self._thread = threading.Thread(target=self._run, name="ffprobe", daemon=True)
         self._thread.start()
+
+    def _set_process(self, proc) -> None:
+        with self._lock:
+            if self._cancelled and proc is not None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                return
+            self._proc = proc
 
     def _run(self) -> None:
         from . import startup_log
 
         try:
             if is_image(self.path):
-                raw_sequence = early_probe.take_sequence(self.path)
-                sequence = (ImageSequence(*raw_sequence) if raw_sequence is not None
-                            else find_sequence(self.path))  # E4 (T99): where seq time goes
-                self.sequence = sequence
-                startup_log.mark(f"probe thread: sequence listed, {len(sequence.files)} frames")
-                self._info = probe_sequence(sequence)
+                if self.sequence is not None:
+                    sequence = self.sequence
+                else:
+                    raw_sequence = early_probe.take_sequence(self.path)
+                    sequence = (ImageSequence(*raw_sequence) if raw_sequence is not None
+                                else find_sequence(self.path))  # E4 (T99): where seq time goes
+                    self.sequence = sequence
+                    startup_log.mark(f"probe thread: sequence listed, {len(sequence.files)} frames")
+                if not self._cloud:
+                    self._cloud = (early_probe.is_cloud_probe(self.path)
+                                   or early_probe.is_cloud_placeholder(sequence.first_file))
+                self._cloud_known.set()
+                self._info = probe_sequence(sequence, on_process=self._set_process,
+                                            cloud=self._cloud)
                 startup_log.mark("probe thread: sequence probed")
             else:
+                if not self._cloud:
+                    self._cloud = early_probe.is_cloud_probe(self.path)
+                self._cloud_known.set()
                 quick = sys.platform == "darwin" and self.path.suffix.lower() == ".mp4"
-                self._info = probe_media(self.path, keyframes_first=quick)
+                self._info = probe_media(self.path, keyframes_first=quick,
+                                         on_process=self._set_process, cloud=self._cloud)
                 startup_log.mark("probe thread: ffprobe done")
         except BaseException as exc:      # handed to the GUI thread in result()
             self._error = exc
+        finally:
+            self._cloud_known.set()
+
+    def is_cloud(self) -> bool:
+        return self._cloud or early_probe.is_cloud_probe(self.path)
+
+    def wait_cloud_known(self) -> bool:
+        """Wait for fast metadata-only sequence discovery if needed, then return is_cloud()."""
+        self._cloud_known.wait()
+        return self.is_cloud()
+
+    def done(self) -> bool:
+        return not self._thread.is_alive()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        early_probe.cancel(self.path)
 
     def peek(self) -> MediaInfo | None:
         """The result if the thread is already done (never waits), else None."""
