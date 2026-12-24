@@ -58,6 +58,26 @@ def check_export_filters(ffmpeg, env=None):
         raise SystemExit(f"{ffmpeg}: HDR export needs FFmpeg filters {', '.join(sorted(missing))}")
 
 
+def check_gifski(contents, env):
+    binary = required(contents / "Frameworks" / "gifski" / "gifski")
+    required(contents / "Resources" / "licenses" / "gifski-LICENSE.txt")
+    if "gifski 1.34.0" not in run(binary, "--version", capture=True, env=env):
+        raise SystemExit("Expected gifski 1.34.0")
+    # Use the actual G3 input format and flags. No encoder fallback during packaging.
+    frames = subprocess.check_output([
+        contents / "Frameworks" / "ffmpeg" / "ffmpeg", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=s=64x36:r=25", "-frames:v", "5",
+        "-pix_fmt", "yuv444p", "-f", "yuv4mpegpipe", "-"], env=env)
+    output = WORK / "gifski-check.gif"
+    output.unlink(missing_ok=True)
+    subprocess.run([binary, "-q", "--fps", "25", "-W", "64", "-H", "36",
+                    "--y4m-color-override", "bt709", "--repeat", "0", "-Q", "95",
+                    "-o", output, "-"], input=frames, env=env, check=True, timeout=30)
+    if not output.read_bytes().startswith(b"GIF89a"):
+        raise SystemExit("Invalid gifski output")
+    output.unlink()
+
+
 def inspect_binaries(contents):
     """Check for absolute external dependencies and find the highest embedded target."""
     mach_o = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}
@@ -164,7 +184,8 @@ def main():
     playback = args.playback_ffmpeg_prefix.resolve()
     av_libs = [required(playback / "lib" / f"lib{name}.dylib")
                for name in ("avformat", "avcodec", "avutil")]
-    check_media_inputs(mpv, media_tools, av_libs)
+    gifski = required(ROOT / "gifski" / "gifski")
+    check_media_inputs(mpv, [*media_tools, gifski], av_libs)
     # Match the versioned install names, even when both prefixes use symlinks.
     linked = {Path(line.split(" (compatibility version")[0].strip()).name
               for line in dependencies.splitlines()[1:]}
@@ -199,13 +220,14 @@ def main():
     if args.identity != "-":
         command.extend(["--codesign-identity", args.identity])
     for binary, destination in [(mpv, "."), (renderer, "."), (audio, "."),
-                                *((tool, "ffmpeg") for tool in media_tools)]:
+                                (gifski, "gifski"), *((tool, "ffmpeg") for tool in media_tools)]:
         command.extend(["--add-binary", f"{binary}:{destination}"])
     for source, destination in [("assets/fonts", "fonts"), ("assets/icons/v2", "icons/v2"),
                                 ("assets/icons/icon.ico", "."), ("LICENSE", "licenses"),
                                 ("LICENSE.LGPL-3.0", "licenses"),
                                 ("assets/icons/LICENSE-FluentEmoji.txt", "licenses"),
                                 ("assets/fonts/LICENSE-Inter.txt", "licenses"),
+                                ("gifski/gifski-LICENSE.txt", "licenses"),
                                 ("THIRD-PARTY.txt", "licenses")]:
         command.extend(["--add-data", f"{ROOT / source}:{destination}"])
     run(sys.executable, ROOT / "tools" / "build_info.py")
@@ -246,6 +268,7 @@ def main():
         run(contents / "Frameworks" / "ffmpeg" / tool.name, "-version", capture=True, env=clean_env)
     check_export_filters(contents / "Frameworks" / "ffmpeg" / "ffmpeg", env=clean_env)
 
+    check_gifski(contents, clean_env)
     print(f"{bundle} (arm64, macOS {minimum}+ based on the bundled binaries)")
 
 

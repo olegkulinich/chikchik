@@ -17,6 +17,7 @@ dist/
 *.exe
 *.dll
 ffmpeg/
+gifski/
 deps-cache/
 LICENSE.LGPL
 

@@ -4,12 +4,14 @@ import json
 import math
 import os
 import re
-import tempfile
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +26,8 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HDR_TRANSFERS = ("smpte2084", "arib-std-b67")
 PRECISE_CONTAINERS = (".mp4", ".mkv", ".mov", ".m4v")
 SCALES = (1.0, 0.75, 0.5, 1 / 3, 0.25)
+DEFAULT_GIF_QUALITY = 95
+GIFSKI_MAX_FPS = 50.0   # GIF browsers clamp 1 cs (10 ms) to 100 ms; gifski min delay is 2 cs (50 fps)
 SUB_CODECS = {
     "subrip": "srt", "ass": "ass", "ssa": "ssa", "mov_text": "text", "webvtt": "vtt",
     "hdmv_pgs_subtitle": "pgs", "dvd_subtitle": "vobsub", "dvb_subtitle": "dvb",
@@ -287,6 +291,21 @@ class ExportJob:
     palette: Path | None = None       # GIF only: temporary palette next to the output
     output_size: tuple[int, int] | None = None  # Explicit W mode
     requested_width: int | None = None         # W before clamping to export geometry
+    gif_quality: int = DEFAULT_GIF_QUALITY     # GIF only: gifski -Q (1–100)
+
+
+@dataclass(frozen=True)
+class PipeStage:
+    """Two-process binary pipe (producer stdout -> consumer stdin).
+
+    Producer writes binary stream to stdout and -progress pipe:2 + errors to stderr.
+    Consumer writes errors to stderr. Optional fallback returns single-process stages
+    to run when the consumer fails without user cancellation."""
+    producer: list[str]
+    consumer: list[str]
+    consumer_name: str = "gifski"
+    cleanup_path: Path | None = None
+    fallback: Callable[[], list[list[str]]] | None = None
 
 
 # ------------------------------------------------------------- helpers
@@ -316,6 +335,24 @@ def executable(name: str) -> str:
     if not result:
         raise RuntimeError(f"{name} not found (neither bundled nor in PATH)")
     return result
+
+
+def gifski_executable() -> str | None:
+    """Return bundled gifski path (gifski/, ffmpeg/, or bundle root), else PATH, else None."""
+    filename = "gifski.exe" if os.name == "nt" else "gifski"
+    for directory in _bundle_dirs():
+        for subdir in ("gifski", "ffmpeg", ""):
+            candidate = (directory / subdir / filename) if subdir else (directory / filename)
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which("gifski")
+
+
+def gif_encoder(env=os.environ) -> str:
+    """Selected GIF encoder: 'gifski' when available unless QTC_GIF_ENCODER=ffmpeg."""
+    if env.get("QTC_GIF_ENCODER", "").strip().lower() == "ffmpeg":
+        return "ffmpeg"
+    return "gifski" if gifski_executable() is not None else "ffmpeg"
 
 
 def seconds(value: float) -> str:
@@ -697,16 +734,22 @@ SCALE_MATRICES = {"bt709": "bt709", "smpte170m": "bt601", "bt470bg": "bt601", "f
                   "smpte240m": "smpte240m", "bt2020nc": "bt2020", "bt2020c": "bt2020"}
 
 
+def _input_color_params(info: MediaInfo) -> tuple[str, str]:
+    """Source YUV matrix and range matching mpv's interpretation."""
+    matrix = SCALE_MATRICES.get(info.color_space)
+    if matrix is None:
+        matrix = "bt709" if info.rgb_tagged_yuv or info.width >= 1280 or info.height > 576 else "bt601"
+    color_range = info.color_range if info.color_range in ("tv", "pc") else "tv"
+    return matrix, color_range
+
+
 def to_rgb(info: MediaInfo, pix_fmt: str) -> list[str]:
     """Conversion into an RGB format with the source's matrix and range spelled out: older
     FFmpeg converts YUV → RGB as BT.601 whatever the tags say. Untagged — as mpv shows it
     (HD → BT.709, SD → BT.601); tagged "gbr" on YUV frames — BT.709."""
     if info.rgb_pixels:
         return [f"format={pix_fmt}"]
-    matrix = SCALE_MATRICES.get(info.color_space)
-    if matrix is None:
-        matrix = "bt709" if info.rgb_tagged_yuv or info.width >= 1280 or info.height > 576 else "bt601"
-    color_range = info.color_range if info.color_range in ("tv", "pc") else "tv"
+    matrix, color_range = _input_color_params(info)
     return [f"scale=in_color_matrix={matrix}:in_range={color_range}", f"format={pix_fmt}"]
 
 
@@ -891,8 +934,24 @@ def _input_args(job: ExportJob) -> list[str]:
     return args + ["-t", seconds(job.duration), "-i", str(job.source)]
 
 
-def build_gif_commands(job: ExportJob) -> tuple[list[list[str]], str]:
-    """Two-pass GIF (palettegen → paletteuse). Return ([pass1, pass2], warning).
+def gif_output_size(job: ExportJob) -> tuple[int, int]:
+    """Exact target dimensions (W, H) for GIF export."""
+    base_w, base_h = (job.crop.width, job.crop.height) if job.crop else (job.info.width, job.info.height)
+    if job.output_size is not None:
+        width, height = job.output_size
+    elif job.scale != 1.0:
+        width, height = scaled_size(base_w, base_h, job.scale)
+    else:
+        width, height = base_w, base_h
+    return max(1, width), max(1, height)
+
+
+def _gifski_fps(value: float) -> str:
+    return f"{value:.6f}".rstrip("0").rstrip(".")
+
+
+def build_ffmpeg_gif_commands(job: ExportJob) -> tuple[list[list[str]], str]:
+    """Two-pass FFmpeg GIF (palettegen → paletteuse). Return ([pass1, pass2], warning).
 
     Pass 1 also writes a null output: palettegen emits its single frame only at the
     end, so without it FFmpeg would report no progress for the whole first pass.
@@ -922,6 +981,87 @@ def build_gif_commands(job: ExportJob) -> tuple[list[list[str]], str]:
         "-an", "-f", "gif", "-y", str(job.temporary_output),
     ]
     return [first, second], warning
+
+
+def build_gifski_stage(job: ExportJob, gifski_path: str | None = None, *,
+                       allow_fallback: bool = True) -> tuple[PipeStage, str]:
+    """Single-pass FFmpeg -> binary Y4M pipe -> gifski stage."""
+    if job.duration <= 0:
+        raise RuntimeError("Out must be later than In")
+    binary = gifski_path or gifski_executable()
+    if not binary:
+        raise RuntimeError("gifski not found")
+
+    source_fps = job.info.fps if job.info.fps > 0 else SEQUENCE_FPS
+    requested_fps = job.fps or source_fps
+    effective_fps = min(requested_fps, GIFSKI_MAX_FPS)
+    # Image sequences (concat demuxer defaults to 25:1 in Y4M) and >50 fps sources
+    # need an explicit fps filter so the Y4M stream rate matches gifski --fps.
+    filter_fps: float | None = None
+    if job.fps is not None or job.info.sequence is not None or requested_fps > GIFSKI_MAX_FPS:
+        filter_fps = effective_fps
+
+    filters, _tags, warning = video_filters(
+        job.info, job.crop, job.scale, filter_fps, gif=True, output_size=job.output_size)
+    if job.info.hdr:
+        filters.append("format=yuv444p")
+    elif job.info.alpha or job.info.rgb_pixels:
+        filters.extend(["scale=out_color_matrix=bt709:out_range=tv", "format=yuv444p"])
+    else:
+        matrix, color_range = _input_color_params(job.info)
+        filters.extend([
+            f"scale=in_color_matrix={matrix}:in_range={color_range}:out_color_matrix=bt709:out_range=tv",
+            "format=yuv444p",
+        ])
+
+    out_w, out_h = gif_output_size(job)
+    quality = max(1, min(100, int(job.gif_quality)))
+
+    producer = [
+        executable("ffmpeg"), "-hide_banner", "-nostdin", "-loglevel", "error",
+        "-progress", "pipe:2", "-nostats",
+        *_input_args(job),
+        "-map", f"0:{job.info.video_index}", "-an", "-sn",
+        "-vf", ",".join(filters),
+        "-f", "yuv4mpegpipe", "-",
+    ]
+    consumer = [
+        binary,
+        "-q",
+        "--fps", _gifski_fps(effective_fps),
+        "-W", str(out_w),
+        "-H", str(out_h),
+        "--y4m-color-override", "bt709",
+        "--repeat", "0",
+        "-Q", str(quality),
+        "-o", str(job.temporary_output),
+        "-",
+    ]
+    fallback = (
+        (lambda: build_ffmpeg_gif_commands(job)[0])
+        if allow_fallback and job.palette is not None
+        else None
+    )
+    stage = PipeStage(
+        producer=producer,
+        consumer=consumer,
+        consumer_name="gifski",
+        cleanup_path=job.temporary_output,
+        fallback=fallback,
+    )
+    return stage, warning
+
+
+def build_gif_commands(job: ExportJob, *, env=os.environ) -> tuple[list[list[str] | PipeStage], str]:
+    """Build GIF export stages: FFmpeg -> gifski pipe when available, else 2-pass FFmpeg."""
+    if job.duration <= 0:
+        raise RuntimeError("Out must be later than In")
+    if gif_encoder(env) == "gifski":
+        gifski_path = gifski_executable()
+        if gifski_path is not None:
+            stage, warning = build_gifski_stage(job, gifski_path)
+            return [stage], warning
+    return build_ffmpeg_gif_commands(job)
 
 
 def png_pattern(folder: Path, stem: str, frame_count: int) -> Path:
@@ -1018,25 +1158,78 @@ def commit_output(temporary: Path, target: Path) -> None:
 # -------------------------------------------------------------- worker
 
 
+_PIPE_WRITE_ERROR_MARKERS = (
+    "broken pipe",
+    "error submitting a packet to the muxer",
+    "error muxing a packet",
+    "error writing trailer",
+    "error closing file",
+    "yuv4mpegpipe",
+    "terminating thread with return code",
+    "task finished with error code",
+    "last message repeated",
+)
+
+
+def _is_pipe_write_error(lines: list[str]) -> bool:
+    """True when FFmpeg stderr contains only downstream broken-pipe / muxer errors."""
+    if not lines:
+        return True
+    return all(any(marker in line.lower() for marker in _PIPE_WRITE_ERROR_MARKERS) for line in lines)
+
+
+def _drain_stream(stream, lines: list[str], limit: int = 50) -> None:
+    try:
+        for raw in stream:
+            text = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else raw.strip()
+            if text:
+                lines.append(text)
+                if len(lines) > limit:
+                    del lines[:-limit]
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 class ExportWorker(QThread):
     progress_changed = Signal(int, int, int)   # stage (0-based), stage count, percent
     completed = Signal(bool, str)
 
-    def __init__(self, commands: list[list[str]], duration: float, parent=None):
+    def __init__(self, commands: Sequence[list[str] | PipeStage], duration: float, parent=None):
         super().__init__(parent)
-        self.commands = commands
+        self.commands = list(commands)
         self.duration = max(0.001, duration)
-        self._process: subprocess.Popen | None = None
+        self._proc_lock = threading.Lock()
+        self._processes: list[subprocess.Popen] = []
         self._cancelled = False
 
     def cancel(self) -> None:
-        self._cancelled = True
-        process = self._process
-        if process is not None and process.poll() is None:
+        with self._proc_lock:
+            self._cancelled = True
+            processes = list(self._processes)
+        for process in processes:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _finish_process(process: subprocess.Popen, *, cancelled: bool) -> int:
+        if cancelled:
             try:
-                process.terminate()
-            except OSError:
-                pass
+                return process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                return process.wait()
+        return process.wait()
 
     @staticmethod
     def _parse_out_time(value: str) -> float:
@@ -1046,6 +1239,31 @@ class ExportWorker(QThread):
         except (ValueError, TypeError):
             return 0.0
 
+    def _consume_progress_line(self, line: str, last_percent: int, stage: int, total: int,
+                               log_lines: list[str]) -> int:
+        current = None
+        if line.startswith("out_time_ms="):
+            # Despite the name, FFmpeg reports microseconds here.
+            try:
+                current = int(line.split("=", 1)[1]) / 1_000_000
+            except ValueError:
+                pass
+        elif line.startswith("out_time="):
+            current = self._parse_out_time(line.split("=", 1)[1])
+
+        if current is not None:
+            percent = max(0, min(99, round(current / self.duration * 100)))
+            if percent > last_percent:
+                last_percent = percent
+                self.progress_changed.emit(stage, total, percent)
+            return last_percent
+
+        if "=" in line and line.split("=", 1)[0].replace("_", "").isalnum() \
+                and " " not in line.split("=", 1)[0]:
+            return last_percent  # other -progress keys
+        log_lines.append(line)
+        return last_percent
+
     def run(self) -> None:
         try:
             total = len(self.commands)
@@ -1053,21 +1271,46 @@ class ExportWorker(QThread):
                 if self._cancelled:
                     self.completed.emit(False, "")
                     return
-                ok, error = self._run_stage(command, stage, total)
-                if not ok:
-                    self.completed.emit(False, "" if self._cancelled else error)
-                    return
+                if isinstance(command, PipeStage):
+                    ok, error, fallback_ok = self._run_pipe_stage(command, stage, total)
+                    if not ok and fallback_ok and not self._cancelled and command.fallback is not None:
+                        if command.cleanup_path is not None:
+                            try:
+                                command.cleanup_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        fallback_commands = command.fallback()
+                        ok, error = self._run_stages(fallback_commands)
+                    if not ok:
+                        self.completed.emit(False, "" if self._cancelled else error)
+                        return
+                else:
+                    ok, error = self._run_stage(command, stage, total)
+                    if not ok:
+                        self.completed.emit(False, "" if self._cancelled else error)
+                        return
             self.completed.emit(True, "")
         except Exception as exc:
             self.completed.emit(False, str(exc))
         finally:
-            self._process = None
+            with self._proc_lock:
+                self._processes.clear()
+
+    def _run_stages(self, commands: list[list[str]]) -> tuple[bool, str]:
+        total = len(commands)
+        for stage, command in enumerate(commands):
+            if self._cancelled:
+                return False, ""
+            ok, error = self._run_stage(command, stage, total)
+            if not ok:
+                return False, error
+        return True, ""
 
     def _run_stage(self, command: list[str], stage: int, total: int) -> tuple[bool, str]:
         log_lines: list[str] = []
         last_percent = -1
         self.progress_changed.emit(stage, total, 0)
-        self._process = subprocess.Popen(
+        process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1078,45 +1321,109 @@ class ExportWorker(QThread):
             bufsize=1,
             creationflags=CREATE_NO_WINDOW,
         )
-        if self._cancelled:
+        with self._proc_lock:
+            self._processes = [process]
+            cancelled = self._cancelled
+        if cancelled:
             self.cancel()
 
-        assert self._process.stdout is not None
-        for raw_line in self._process.stdout:
+        assert process.stdout is not None
+        for raw_line in process.stdout:
             line = raw_line.strip()
-            if not line:
-                continue
+            if line:
+                last_percent = self._consume_progress_line(line, last_percent, stage, total, log_lines)
 
-            current = None
-            if line.startswith("out_time_ms="):
-                # Despite the name, FFmpeg reports microseconds here.
-                try:
-                    current = int(line.split("=", 1)[1]) / 1_000_000
-                except ValueError:
-                    pass
-            elif line.startswith("out_time="):
-                current = self._parse_out_time(line.split("=", 1)[1])
-
-            if current is not None:
-                percent = max(0, min(99, round(current / self.duration * 100)))
-                if percent > last_percent:
-                    last_percent = percent
-                    self.progress_changed.emit(stage, total, percent)
-                continue
-
-            if "=" in line and line.split("=", 1)[0].replace("_", "").isalnum() \
-                    and " " not in line.split("=", 1)[0]:
-                continue  # other -progress keys
-            log_lines.append(line)
-
-        return_code = self._process.wait()
-        self._process = None
+        return_code = self._finish_process(process, cancelled=self._cancelled)
+        with self._proc_lock:
+            self._processes.clear()
         if self._cancelled:
             return False, ""
         if return_code != 0:
             details = "\n".join(log_lines[-25:])
             return False, details or f"FFmpeg exited with code {return_code}"
         return True, ""
+
+    def _run_pipe_stage(self, pipe: PipeStage, stage: int, total: int) -> tuple[bool, str, bool]:
+        """Run producer -> consumer binary pipe. Return (ok, error, fallback_eligible)."""
+        producer_logs: list[str] = []
+        consumer_logs: list[str] = []
+        last_percent = -1
+        self.progress_changed.emit(stage, total, 0)
+
+        producer = subprocess.Popen(
+            pipe.producer,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        assert producer.stdout is not None and producer.stderr is not None
+        try:
+            consumer = subprocess.Popen(
+                pipe.consumer,
+                stdin=producer.stdout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError as exc:
+            try:
+                producer.stdout.close()
+                producer.stderr.close()
+            except OSError:
+                pass
+            try:
+                producer.terminate()
+            except OSError:
+                pass
+            self._finish_process(producer, cancelled=True)
+            return False, f"Could not start {pipe.consumer_name}: {exc}", not self._cancelled
+
+        # Release parent's read handle so EOF and broken-pipe propagate cleanly.
+        producer.stdout.close()
+        with self._proc_lock:
+            self._processes = [producer, consumer]
+            cancelled = self._cancelled
+        if cancelled:
+            self.cancel()
+
+        assert consumer.stderr is not None
+        drain = threading.Thread(
+            target=_drain_stream, args=(consumer.stderr, consumer_logs), daemon=True,
+        )
+        drain.start()
+
+        try:
+            for raw_bytes in producer.stderr:
+                line = raw_bytes.decode("utf-8", "replace").strip()
+                if line:
+                    last_percent = self._consume_progress_line(
+                        line, last_percent, stage, total, producer_logs,
+                    )
+        finally:
+            try:
+                producer.stderr.close()
+            except OSError:
+                pass
+
+        producer_rc = self._finish_process(producer, cancelled=self._cancelled)
+        consumer_rc = self._finish_process(consumer, cancelled=self._cancelled)
+        drain.join(timeout=2.0)
+        with self._proc_lock:
+            self._processes.clear()
+
+        if self._cancelled:
+            return False, "", False
+        if producer_rc == 0 and consumer_rc == 0:
+            return True, "", False
+        if producer_rc != 0 and not _is_pipe_write_error(producer_logs):
+            details = "\n".join(producer_logs[-25:])
+            return False, details or f"FFmpeg exited with code {producer_rc}", False
+        if consumer_rc != 0:
+            details = "\n".join(consumer_logs[-25:])
+            return False, details or f"{pipe.consumer_name} exited with code {consumer_rc}", True
+        details = "\n".join(producer_logs[-25:])
+        return False, details or f"FFmpeg exited with code {producer_rc}", False
 
 
 # E4 (T97): decoder per file. Hardware decoder init costs ~110–130 ms before the first
