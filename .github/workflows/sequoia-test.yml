@@ -96,8 +96,12 @@ jobs:
           archive="ChikChik-$version-macOS-arm64.zip"
           notices="ChikChik-$version-macOS-Third-Party-Notices.zip"
           mkdir -p artifact
-          ditto -c -k --keepParent "$app" "artifact/$archive"
-          ditto -c -k --keepParent "$app/Contents/Resources/licenses" "artifact/$notices"
+          ditto -c -k --norsrc --noextattr --keepParent "$app" "artifact/$archive"
+          ditto -c -k --norsrc --noextattr --keepParent "$app/Contents/Resources/licenses" "artifact/$notices"
+          # Plain ZIP extractors leave AppleDouble files inside signed Qt frameworks.
+          check_dir="$(mktemp -d)"
+          unzip -q "artifact/$archive" -d "$check_dir"
+          codesign --verify --deep --strict "$check_dir/ChikChik.app"
           cd artifact
           shasum -a 256 "$archive" > "$archive.sha256"
           shasum -a 256 "$notices" > "$notices.sha256"
