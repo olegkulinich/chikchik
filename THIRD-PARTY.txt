@@ -57,7 +57,9 @@ gifski 1.34.0 (Apple Silicon CLI without FFmpeg) - GNU AGPL v3
   File:    Contents/Frameworks/gifski/gifski (run as a separate program)
   License: gifski-LICENSE.txt
   Source:  https://github.com/ImageOptim/gifski/tree/1060eab4500a20f27e2fa3ab7e85473d0e921cbd
-  Build:   packaging/macos/build_gifski.sh
+  Build:   packaging/macos/build_gifski.sh (default binary and gifsicle features)
+  Crates:  gifski-notices/packages.txt, dependencies.txt, Cargo.lock and bundled notices
+  The gifsicle module is part of the pinned gifski source (src/gifsicle.rs).
 
 FFmpeg 9.1 command-line tools, built with --enable-gpl and libx264
   License: GNU GPL v2 or later; see media/COPYING.GPLv2 and media/LICENSE.md.

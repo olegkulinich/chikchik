@@ -61,6 +61,10 @@ def check_export_filters(ffmpeg, env=None):
 def check_gifski(contents, env):
     binary = required(contents / "Frameworks" / "gifski" / "gifski")
     required(contents / "Resources" / "licenses" / "gifski-LICENSE.txt")
+    notices = contents / "Resources" / "licenses" / "gifski-notices"
+    for name in ("packages.txt", "dependencies.txt", "Cargo.lock"):
+        if not required(notices / name).stat().st_size:
+            raise SystemExit(f"Empty gifski notice: {name}")
     if "gifski 1.34.0" not in run(binary, "--version", capture=True, env=env):
         raise SystemExit("Expected gifski 1.34.0")
     # Use the actual G3 input format and flags. No encoder fallback during packaging.
@@ -228,6 +232,7 @@ def main():
                                 ("assets/icons/LICENSE-FluentEmoji.txt", "licenses"),
                                 ("assets/fonts/LICENSE-Inter.txt", "licenses"),
                                 ("gifski/gifski-LICENSE.txt", "licenses"),
+                                ("gifski/gifski-notices", "licenses/gifski-notices"),
                                 ("THIRD-PARTY.txt", "licenses")]:
         command.extend(["--add-data", f"{ROOT / source}:{destination}"])
     run(sys.executable, ROOT / "tools" / "build_info.py")
@@ -259,7 +264,8 @@ def main():
     plist.write_bytes(plistlib.dumps(metadata))
 
     flags = ["--options", "runtime", "--timestamp"] if args.identity != "-" else []
-    for binary in (bundled_audio, bundled_mpv):
+    bundled_gifski = required(contents / "Frameworks" / "gifski" / "gifski")
+    for binary in (bundled_audio, bundled_mpv, bundled_gifski):
         run("codesign", "--force", "--sign", args.identity, *flags, binary)
     run("codesign", "--force", "--sign", args.identity, *flags, bundle)
     run("codesign", "--verify", "--deep", "--strict", bundle)
