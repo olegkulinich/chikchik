@@ -20,6 +20,9 @@ env:
   FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip
   FFMPEG_ZIP_SHA256: 60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba
   FFMPEG_EXE_SHA256: 3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec
+  GIFSKI_URL: https://github.com/ImageOptim/gifski/releases/download/1.34.0/gifski-1.34.0.tar.xz
+  GIFSKI_TAR_SHA256: b9b6591aa163123d737353d9c8581efdf3234d28eeaa45329b31da905cd5a996
+  GIFSKI_EXE_SHA256: 9da8553cbe71c0facf544634b4e377262ea30d34becdc0ca077306342e776295
 
 jobs:
   build:
@@ -52,9 +55,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps-cache
-          key: deps-${{ env.MPV_ZIP_SHA256 }}-${{ env.FFMPEG_ZIP_SHA256 }}
+          key: deps-${{ env.MPV_ZIP_SHA256 }}-${{ env.FFMPEG_ZIP_SHA256 }}-${{ env.GIFSKI_TAR_SHA256 }}
 
-      - name: libmpv + FFmpeg (download, verify SHA256, unpack)
+      - name: libmpv + FFmpeg + gifski (download, verify SHA256, unpack)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -64,19 +67,26 @@ jobs:
             $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
             if ($got -ne $sha) { Remove-Item $file; throw "SHA256 mismatch for ${file}: $got" }
           }
-          Get-Verified $env:MPV_URL    deps-cache\mpv.zip    $env:MPV_ZIP_SHA256
-          Get-Verified $env:FFMPEG_URL deps-cache\ffmpeg.zip $env:FFMPEG_ZIP_SHA256
+          Get-Verified $env:MPV_URL    deps-cache\mpv.zip       $env:MPV_ZIP_SHA256
+          Get-Verified $env:FFMPEG_URL deps-cache\ffmpeg.zip    $env:FFMPEG_ZIP_SHA256
+          Get-Verified $env:GIFSKI_URL deps-cache\gifski.tar.xz $env:GIFSKI_TAR_SHA256
 
           Expand-Archive deps-cache\mpv.zip    -DestinationPath tmp-mpv
           Expand-Archive deps-cache\ffmpeg.zip -DestinationPath tmp-ff
+          New-Item -ItemType Directory -Force tmp-gifski | Out-Null
+          tar.exe -xf deps-cache\gifski.tar.xz -C tmp-gifski win/gifski.exe LICENSE
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed extracting gifski" }
           Copy-Item tmp-mpv\libmpv-2.dll, tmp-mpv\LICENSE.LGPL .
           $ff = (Get-ChildItem tmp-ff -Directory)[0].FullName
           New-Item -ItemType Directory -Force ffmpeg | Out-Null
           Copy-Item "$ff\bin\ffmpeg.exe", "$ff\bin\ffprobe.exe", "$ff\LICENSE" ffmpeg\
-          Remove-Item -Recurse tmp-mpv, tmp-ff
+          New-Item -ItemType Directory -Force gifski | Out-Null
+          Copy-Item tmp-gifski\win\gifski.exe, tmp-gifski\LICENSE gifski\
+          Remove-Item -Recurse tmp-mpv, tmp-ff, tmp-gifski
 
           if ((Get-FileHash libmpv-2.dll).Hash.ToLower() -ne $env:MPV_DLL_SHA256) { throw "libmpv-2.dll hash" }
           if ((Get-FileHash ffmpeg\ffmpeg.exe).Hash.ToLower() -ne $env:FFMPEG_EXE_SHA256) { throw "ffmpeg.exe hash" }
+          if ((Get-FileHash gifski\gifski.exe).Hash.ToLower() -ne $env:GIFSKI_EXE_SHA256) { throw "gifski.exe hash" }
 
       - name: Inno Setup
         run: choco install innosetup --version ${{ env.INNO_SETUP_VERSION }} -y --no-progress --allow-downgrade

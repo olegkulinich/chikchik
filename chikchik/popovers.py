@@ -30,6 +30,9 @@ class SettingsPopover(Popover):
         self.config = config
         self._encoder_titles: list[QLabel] = []
         self._encoder_sections: list[QWidget] = []
+        self._gif_encoder_titles: list[QLabel] = []
+        self._gif_encoder_sections: list[QWidget] = []
+        self._gif_v1_box: QWidget | None = None
         self._settings_root = self.body
         if self.v2:
             self._settings_scroll = _PopoverScrollArea()
@@ -64,6 +67,15 @@ class SettingsPopover(Popover):
             ("medium", "Medium", "x264 preset medium"),
             ("slow", "Slow", "x264 preset slow"),
         ], "speed", hint="Slower — smaller file, same quality.", encoder=True)
+        self.gif_quality = self._section("Quality", [
+            ("high", "High", "gifski Q100"),
+            ("medium", "Medium", "gifski Q95"),
+            ("low", "Low", "gifski Q85"),
+        ], "gif_quality", hint="Higher quality — bigger file.", gif_encoder=True)
+        for section in self._gif_encoder_sections:
+            section.setVisible(False)
+        if self._gif_v1_box is not None:
+            self._gif_v1_box.setVisible(False)
 
         self._settings_body.addWidget(self._section_label("Default Format"))
         self.default_format = Segmented([
@@ -185,26 +197,42 @@ class SettingsPopover(Popover):
             self._settings_body.addSpacing(10)
 
     def _section(self, title: str, options, key: str, last: bool = False,
-                 hint: str = "", encoder: bool = False) -> Segmented:
+                 hint: str = "", encoder: bool = False, gif_encoder: bool = False) -> Segmented:
+        target = self._settings_body
+        if gif_encoder and not self.v2:
+            box = QWidget()
+            target = QVBoxLayout(box)
+            target.setContentsMargins(0, 0, 0, 0)
+            target.setSpacing(6)
+            self._settings_body.addWidget(box)
+            self._gif_v1_box = box
         label = self._section_label(title)
-        self._settings_body.addWidget(label)
+        target.addWidget(label)
         seg = Segmented(options)
         seg.setProperty("v2SettingsChoices", self.v2)
         seg.selected.connect(lambda value, k=key: self.config.set(k, value))
-        self._settings_body.addWidget(seg)
+        target.addWidget(seg)
         if hint:
             if self.v2:
                 label.setToolTip(hint)
                 label.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             else:
-                self._settings_body.addWidget(dim_label(hint))
+                target.addWidget(dim_label(hint))
         if encoder:
             if self.v2:
                 self._encoder_sections.append(self._settings_body.parentWidget())
             else:
                 self._encoder_titles.append(label)
+        if gif_encoder:
+            if self.v2:
+                self._gif_encoder_sections.append(self._settings_body.parentWidget())
+            else:
+                self._gif_encoder_titles.append(label)
         if not last:
-            self._section_end()
+            if gif_encoder and not self.v2:
+                target.addSpacing(10)
+            else:
+                self._section_end()
         return seg
 
     def _explorer_toggled(self, item: str, on: bool) -> None:
@@ -215,25 +243,39 @@ class SettingsPopover(Popover):
         self.explorer[item].set_checked(context_menu.is_installed(item))
 
     def set_encoder_enabled(self, enabled: bool) -> None:
-        """Quality and Speed are x264 settings. Keep their saved values across formats."""
+        """Backwards-compatible helper for MP4 encoder section visibility."""
+        self.set_encoder_mode("mp4" if enabled else "none")
+
+    def set_encoder_mode(self, mode: str) -> None:
+        """Show encoder settings for the active export format ('mp4', 'gif', or 'none')."""
+        show_mp4 = mode == "mp4"
+        show_gif = mode == "gif"
         if self.v2:
-            changed = any(section.isHidden() == enabled for section in self._encoder_sections)
+            changed = (
+                any(section.isHidden() == show_mp4 for section in self._encoder_sections)
+                or any(section.isHidden() == show_gif for section in self._gif_encoder_sections)
+            )
             for section in self._encoder_sections:
-                section.setVisible(enabled)
+                section.setVisible(show_mp4)
+            for section in self._gif_encoder_sections:
+                section.setVisible(show_gif)
             if changed and self.isVisible():
                 bounds = self.screen().availableGeometry()
                 self._fit_settings_height(bounds.height())
                 self.move(self.x(), max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height())))
             return
         for seg in (self.quality, self.speed):
-            seg.setEnabled(enabled)
+            seg.setEnabled(show_mp4)
         for label in self._encoder_titles:
-            label.setProperty("dim", not enabled)
+            label.setProperty("dim", not show_mp4)
             theme.repolish(label)
+        if self._gif_v1_box is not None:
+            self._gif_v1_box.setVisible(show_gif)
 
     def refresh(self) -> None:
-        for seg, key in ((self.quality, "quality"), (self.speed, "speed"),
-                         (self.save_to, "save_to"), (self.default_format, "default_format")):
+        for seg, key in ((self.quality, "quality"), (self.gif_quality, "gif_quality"),
+                         (self.speed, "speed"), (self.save_to, "save_to"),
+                         (self.default_format, "default_format")):
             seg.set_value(self.config.get(key))
         self.autoplay.set_checked(self.config.flag("autoplay"))
         last = self.config.flag("last_used")
@@ -294,7 +336,7 @@ class SettingsPopover(Popover):
             self._set_update_button("latest" if ok else "error")
 
     def eventFilter(self, obj, event) -> bool:
-        if obj in self._encoder_titles and obj.toolTip():
+        if (obj in self._encoder_titles or obj in self._gif_encoder_titles) and obj.toolTip():
             if event.type() == QEvent.Type.FocusIn:
                 QToolTip.showText(obj.mapToGlobal(obj.rect().bottomLeft()), obj.toolTip(), obj)
             elif event.type() == QEvent.Type.FocusOut:

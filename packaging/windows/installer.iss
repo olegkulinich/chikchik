@@ -58,6 +58,7 @@ Source: "..\..\LICENSE"; DestDir: "{app}\licenses"; DestName: "ChikChik-GPL-3.0.
 Source: "..\..\LICENSE.LGPL-3.0"; DestDir: "{app}\licenses"; DestName: "Qt-LGPL-3.0.txt"; Flags: ignoreversion
 Source: "..\..\LICENSE.LGPL"; DestDir: "{app}\licenses"; DestName: "mpv-LICENSE.LGPL"; Flags: ignoreversion
 Source: "..\..\ffmpeg\LICENSE"; DestDir: "{app}\licenses"; DestName: "FFmpeg-LICENSE.txt"; Flags: ignoreversion
+Source: "..\..\gifski\LICENSE"; DestDir: "{app}\licenses"; DestName: "gifski-LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\assets\fonts\LICENSE-Inter.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\..\assets\icons\LICENSE-FluentEmoji.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
