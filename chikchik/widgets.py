@@ -21,7 +21,7 @@ import html
 import sys
 import time
 
-from PySide6.QtGui import QCursor, QFont, QFontDatabase, QInputDevice, QPointingDevice
+from PySide6.QtGui import QCursor, QInputDevice, QPointingDevice
 
 from . import perf_log, win_frame
 from . import theme
@@ -185,7 +185,10 @@ def mac_physical_key(event: QKeyEvent) -> int | None:
 def portable_combo(event: QKeyEvent) -> str:
     """Key event → portable text ("Ctrl+Shift+T"), non-Latin letters as Latin."""
     key = int(event.key())
-    if sys.platform == "win32" and 0x7F < key < 0x01000000:     # printable, not ASCII
+    if win_frame.is_hide_ui_shortcut(event):
+        # Match the physical key consumed by MainWindow, including Shift on EN and RU.
+        key = Qt.Key.Key_Backslash
+    elif sys.platform == "win32" and 0x7F < key < 0x01000000:     # printable, not ASCII
         vk = event.nativeVirtualKey()
         if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:            # digits, A–Z = ASCII
             key = vk
@@ -692,13 +695,12 @@ class ProgressButton(QPushButton):
     """Export button: while busy shows the progress with a fill; on hover it turns
     red and reads "Cancel" (T19c) — a click cancels."""
 
-    def __init__(self, text: str, parent=None, *, compact: bool = False):
+    MINIMUM_WIDTH = 52
+
+    def __init__(self, text: str, parent=None):
         super().__init__(text, parent)
         self.idle_text = text
-        self._compact = compact
-        self._minimum_width = 52 if compact else 64
-        self._label_padding = 12 if compact else 28
-        self.setMinimumWidth(self._minimum_width)
+        self.setMinimumWidth(self.MINIMUM_WIDTH)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -713,8 +715,8 @@ class ProgressButton(QPushButton):
 
     def _show_idle(self) -> None:
         metrics = self.fontMetrics()
-        idle_width = metrics.horizontalAdvance(self.idle_text) + self._label_padding
-        self.setFixedWidth(max(self._minimum_width, idle_width))
+        idle_width = metrics.horizontalAdvance(self.idle_text) + 12
+        self.setFixedWidth(max(self.MINIMUM_WIDTH, idle_width))
         self.setText(self.idle_text)
 
     def set_busy(self, busy: bool) -> None:
@@ -754,13 +756,13 @@ class ProgressButton(QPushButton):
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Cancel")
             p.end()
             return
-        p.fillPath(path, QColor(theme.V2_EXPORT_PROGRESS_TRACK if self._compact else theme.BUTTON))
+        p.fillPath(path, QColor(theme.V2_EXPORT_PROGRESS_TRACK))
         p.setClipPath(path)
         fill = QRectF(self.rect())
         fill.setWidth(fill.width() * self.percent / 100)
         p.fillRect(fill, QColor(theme.EXPORT_PROGRESS_FILL))
         p.setClipping(False)
-        p.setPen(QColor(theme.V2_EXPORT_PROGRESS_TEXT if self._compact else theme.TEXT))
+        p.setPen(QColor(theme.V2_EXPORT_PROGRESS_TEXT))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text())
         p.end()
 
@@ -1553,12 +1555,6 @@ class Timeline(QWidget):
 # -------------------------------------------------------------- popover
 
 
-def _glyph_font() -> str:
-    """Segoe Fluent Icons (Win 11) / MDL2 (Win 10) for ✕; "" → a plain ✕."""
-    families = QFontDatabase.families()
-    return next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), "")
-
-
 class _PopoverClose(QPushButton):
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -1618,56 +1614,41 @@ class Popover(QFrame):
         outer.setContentsMargins(0, 0, 0, 0)
         self.panel = QFrame()
         self.panel.setObjectName("Panel")
-        self.v2 = getattr(parent, "_v2_layout", False)
-        self.panel.setProperty("v2Popover", self.v2)
+        self.panel.setProperty("v2Popover", True)
         outer.addWidget(self.panel)
         self.body = QVBoxLayout(self.panel)
-        if self.v2:
-            self.setFixedWidth(self.V2_WIDTH)
-            self.body.setContentsMargins(0, 0, 0, 8)
-        else:
-            self.body.setContentsMargins(theme.GAP2, 12, theme.GAP2, theme.GAP2)
-        self.body.setSpacing(6)
+        self.setFixedWidth(self.V2_WIDTH)
+        self.body.setContentsMargins(0, 0, 0, 8)
+        self.body.setSpacing(0)
         # 12.9: title centred, ✕ on its line at the right (title colour, lighter on hover)
-        mac_v2 = self.v2 and sys.platform == "darwin"
-        header = _PopoverTitle(title) if mac_v2 else dim_label(title)
+        mac = sys.platform == "darwin"
+        header = _PopoverTitle(title) if mac else dim_label(title)
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row = QHBoxLayout()
-        row.setContentsMargins(8 if self.v2 else 0, 0, 8 if self.v2 else 0, 0)
+        row.setContentsMargins(8, 0, 8, 0)
         row.setSpacing(0)
-        close = (_PopoverClose if self.v2 else QPushButton)("\uE8BB" if _glyph_font() else "✕")
+        close = _PopoverClose()
         close.setObjectName("PopoverClose")
         close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.setFixedSize(self.CLOSE, self.CLOSE)
-        if self.v2:
-            close.setText("")
-            close.setAccessibleName("Close")
-            header.setFixedHeight(self.V2_BAR_HEIGHT)
-            if mac_v2:
-                for widget in (header, close):
-                    widget.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
-        elif _glyph_font():
-            font = QFont(_glyph_font())
-            font.setPixelSize(12)
-            close.setFont(font)
+        close.setAccessibleName("Close")
+        header.setFixedHeight(self.V2_BAR_HEIGHT)
+        if mac:
+            for widget in (header, close):
+                widget.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
         close.clicked.connect(self.close)
         row.addSpacing(self.CLOSE)                 # keeps the title in the middle
         row.addWidget(header, 1)
         row.addWidget(close, 0, Qt.AlignmentFlag.AlignVCenter)
-        if self.v2:
-            title_bar = QWidget(self.panel)
-            title_bar.setLayout(row)
-            title_bar.setFixedHeight(self.V2_BAR_HEIGHT)
-            self.body.addWidget(title_bar)
-            self.body.setSpacing(0)
-            line = QFrame()
-            line.setObjectName("PopoverDivider")
-            line.setFixedHeight(1)
-            self.body.addWidget(line)
-        else:
-            self.body.addLayout(row)
-            self.body.addSpacing(10)
+        title_bar = QWidget(self.panel)
+        title_bar.setLayout(row)
+        title_bar.setFixedHeight(self.V2_BAR_HEIGHT)
+        self.body.addWidget(title_bar)
+        line = QFrame()
+        line.setObjectName("PopoverDivider")
+        line.setFixedHeight(1)
+        self.body.addWidget(line)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

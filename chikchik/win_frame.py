@@ -1,8 +1,7 @@
 """Windows Hide UI keeps native moving, sizing and Snap.
 
-V2 clips the native window to the unchanged video canvas. The legacy UI uses
-WM_NCCALCSIZE to make the whole window client area. WM_NCHITTEST routes resize
-edges and the hover title to Windows in both modes.
+Hide UI clips the native window to the unchanged video canvas. WM_NCHITTEST
+routes resize edges and the hover title to Windows.
 """
 from __future__ import annotations
 
@@ -104,11 +103,15 @@ if ENABLED:
 VK_OEM_5 = 0xDC          # the physical \\ | key on Windows, whatever the layout
 
 
-def is_backslash_key(event) -> bool:
-    """T27: Ctrl+\\ / Ctrl+Shift+\\ by the physical key — with Shift the same key types
-    | (EN) or / (RU), and Qt matches shortcuts by the character, so Ctrl+Shift+\\
-    never fired. Figma works by the key, so do we."""
-    return ENABLED and event.nativeVirtualKey() == VK_OEM_5
+def is_hide_ui_shortcut(event) -> bool:
+    """Reserve only Ctrl+backslash and its Shift variant (| on EN, / on RU)."""
+    if not ENABLED or event.nativeVirtualKey() != VK_OEM_5:
+        return False
+    from PySide6.QtCore import Qt
+
+    mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    return mods in (ctrl, ctrl | Qt.KeyboardModifier.ShiftModifier)
 
 
 SCAN_SLASH = 0x35        # the physical / ? key (US position), whatever the layout
@@ -152,30 +155,6 @@ def caption_button_width(widget):
             or bounds.left >= bounds.right):
         return 138
     return round((bounds.right - bounds.left) / widget.devicePixelRatioF())
-
-
-def calc_size(hwnd, wparam, lparam) -> bool:
-    """WM_NCCALCSIZE: client area = the whole window. A maximized window hangs its
-    frame off-screen, so pull the client rect back in by the frame thickness."""
-    if not wparam:
-        return False
-    if _user32.IsZoomed(hwnd):
-        params = _NCCALCSIZE_PARAMS.from_address(lparam)
-        try:
-            dpi = _user32.GetDpiForWindow(hwnd)
-            padded = _user32.GetSystemMetricsForDpi(92, dpi)          # SM_CXPADDEDBORDER
-            fx = _user32.GetSystemMetricsForDpi(32, dpi) + padded     # SM_CXSIZEFRAME
-            fy = _user32.GetSystemMetricsForDpi(33, dpi) + padded     # SM_CYSIZEFRAME
-        except Exception:
-            padded = _user32.GetSystemMetrics(92)
-            fx = _user32.GetSystemMetrics(32) + padded
-            fy = _user32.GetSystemMetrics(33) + padded
-        rect = params.rgrc[0]
-        rect.left += fx
-        rect.top += fy
-        rect.right -= fx
-        rect.bottom -= fy
-    return True
 
 
 DWMWA_BORDER_COLOR = 34            # Windows 11 (build 22000+); error on Windows 10
@@ -284,9 +263,8 @@ def set_canvas_region(widget, canvas, *, redraw=False) -> bool:
                             top + round(canvas.height() * dpr), redraw=redraw)
 
 
-def refresh(widget, hidden: bool, *, clean: bool = False,
-            recalculate: bool = True, caption_height: int = 0) -> None:
-    """Apply the frame appearance and, for legacy Hide UI, recalculate its client area."""
+def refresh(widget, hidden: bool, *, recalculate: bool = True, caption_height: int = 0) -> None:
+    """Apply the frame appearance and optionally recalculate its client area."""
     if not ENABLED:
         return
     hwnd = wintypes.HWND(int(widget.winId()))
@@ -294,11 +272,10 @@ def refresh(widget, hidden: bool, *, clean: bool = False,
     _dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
     _set_dwm_attribute(hwnd, DWMWA_BORDER_COLOR,
                        DWMWA_COLOR_NONE if hidden else DWMWA_COLOR_DEFAULT)
-    if clean:
-        _set_dwm_attribute(hwnd, DWMWA_NCRENDERING_POLICY,
-                           DWMNCRP_DISABLED if hidden else DWMNCRP_USEWINDOWSTYLE)
-        _set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
-                           DWMWCP_DONOTROUND if hidden else DWMWCP_DEFAULT)
+    _set_dwm_attribute(hwnd, DWMWA_NCRENDERING_POLICY,
+                       DWMNCRP_DISABLED if hidden else DWMNCRP_USEWINDOWSTYLE)
+    _set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                       DWMWCP_DONOTROUND if hidden else DWMWCP_DEFAULT)
     if recalculate:
         # NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
         _user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)

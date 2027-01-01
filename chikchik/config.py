@@ -7,6 +7,7 @@ from PySide6.QtCore import QObject, QSettings, Signal
 from PySide6.QtGui import QKeySequence
 
 from .backend import SCALES
+from .version import APP_NAME
 
 # Stored ids stay "normal"/"small" (shown as Medium/Low) so saved choices survive updates.
 QUALITY = {"high": 18, "normal": 20, "small": 25}
@@ -97,21 +98,20 @@ MENU_SHORTCUTS = {
     "copy_frame": ("Copy Frame", "Ctrl+C"),   # T19a
     "fit": ("Fit", "Ctrl+0"),                 # T20
     "actual_size": ("Actual Size", "Ctrl+1"), # T20
-    "minimize_ui": ("Minimize UI", "Ctrl+Shift+\\"),   # T27
     "hide_ui": ("Hide UI", "Ctrl+\\"),                  # T27
     "fit_window": ("Fit Window to Video", "Ctrl+Shift+R"),  # T43
     "pin": ("Pin on Top", "Ctrl+Shift+A"),                  # T45 (↔ Unpin)
     "quit": ("Quit", "Ctrl+Q"),
 }
 
-# Extra key spellings for menu shortcuts (Shift+\ is reported as | on some layouts).
-MENU_ALIASES = {"minimize_ui": ("Ctrl+|", "Ctrl+Shift+|")}
+# Windows consumes the physical Shift variant even though it has no menu action.
+RESERVED_UI_KEY = (APP_NAME, "Ctrl+Shift+\\")
 
 # T65: Esc never changes data — it only leaves fullscreen (fields and windows
 # handle their own Esc). Fixed, but checked for conflicts like the menu shortcuts.
 ESC_KEY = ("Exit Fullscreen", "Esc")
 
-UI_MODES = ("normal", "minimal", "hidden")
+UI_MODES = ("normal", "hidden")
 
 _ARROWS = {"Left": "←", "Right": "→", "Up": "↑", "Down": "↓"}
 
@@ -243,7 +243,7 @@ class Config(QObject):
         for action in HOTKEY_ACTIONS:
             if action.id != exclude and current[action.id] and QKeySequence(current[action.id]) == wanted:
                 return action.title
-        for title, key in (*MENU_SHORTCUTS.values(), ESC_KEY):
+        for title, key in (*MENU_SHORTCUTS.values(), ESC_KEY, RESERVED_UI_KEY):
             if QKeySequence(key) == wanted:
                 return title
         return ""
@@ -301,7 +301,7 @@ class Config(QObject):
         self._store.setValue("ui/hotkeys_height", height)
 
     def ui_mode(self) -> str:
-        """T27: normal | minimal (Minimize UI) | hidden (Hide UI) — remembered."""
+        """Saved legacy minimal mode and unknown values open in Normal."""
         value = str(self._store.value("window/ui_mode", "normal"))
         return value if value in UI_MODES else "normal"
 

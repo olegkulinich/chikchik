@@ -1,12 +1,10 @@
 """Settings and Hotkeys popovers."""
 from __future__ import annotations
 
-import sys
-
 from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                               QScrollArea, QScrollBar, QToolTip, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+                               QScrollBar, QVBoxLayout, QWidget)
 
 from . import context_menu
 from . import theme
@@ -18,9 +16,7 @@ from .widgets import CheckBox, Popover, Segmented, button, dim_label, portable_c
 
 
 class SettingsPopover(Popover):
-    """T25 order: Playback → Quality → Speed → Default Format → Export → Explorer Menu →
-    Updates → version + update button (T33). Width follows the content (widest row
-    + 16 px on both sides)."""
+    """Scrollable settings with encoder sections for the active export format."""
 
     def __init__(self, config: Config, checker: updates.UpdateChecker | None = None,
                  parent=None):
@@ -28,29 +24,24 @@ class SettingsPopover(Popover):
         self.pos_name = "settings"
         self.toggle_keys = (MENU_SHORTCUTS["settings"][1],)          # 9a: Ctrl+K closes too
         self.config = config
-        self._encoder_titles: list[QLabel] = []
         self._encoder_sections: list[QWidget] = []
-        self._gif_encoder_titles: list[QLabel] = []
         self._gif_encoder_sections: list[QWidget] = []
-        self._gif_v1_box: QWidget | None = None
-        self._settings_root = self.body
-        if self.v2:
-            self._settings_scroll = _PopoverScrollArea()
-            self._settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
-            self._settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self._settings_scroll.setWidgetResizable(True)
-            self._settings_content = QWidget()
-            self._settings_root = QVBoxLayout(self._settings_content)
-            self._settings_root.setContentsMargins(0, 0, 0, 0)
-            self._settings_root.setSpacing(0)
-            self._settings_scroll.setWidget(self._settings_content)
-            # Let the rounded panel paint behind the scroll contents.
-            self._settings_content.setAutoFillBackground(False)
-            self._settings_scroll.viewport().setAutoFillBackground(False)
-            self.body.addWidget(self._settings_scroll)
+        self._settings_scroll = _PopoverScrollArea()
+        self._settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._settings_scroll.setWidgetResizable(True)
+        self._settings_content = QWidget()
+        self._settings_root = QVBoxLayout(self._settings_content)
+        self._settings_root.setContentsMargins(0, 0, 0, 0)
+        self._settings_root.setSpacing(0)
+        self._settings_scroll.setWidget(self._settings_content)
+        # Let the rounded panel paint behind the scroll contents.
+        self._settings_content.setAutoFillBackground(False)
+        self._settings_scroll.viewport().setAutoFillBackground(False)
+        self.body.addWidget(self._settings_scroll)
         self._settings_body = self._settings_section()
 
-        self._settings_body.addWidget(self._section_label("Playback"))
+        self._settings_body.addWidget(dim_label("Playback"))
         self.autoplay = CheckBox("Autoplay")
         self.autoplay.setToolTip("Start playing when a file opens")
         self.autoplay.toggled.connect(lambda on: config.set_flag("autoplay", on))
@@ -74,18 +65,16 @@ class SettingsPopover(Popover):
         ], "gif_quality", hint="Higher quality — bigger file.", gif_encoder=True)
         for section in self._gif_encoder_sections:
             section.setVisible(False)
-        if self._gif_v1_box is not None:
-            self._gif_v1_box.setVisible(False)
 
-        self._settings_body.addWidget(self._section_label("Default Format"))
+        self._settings_body.addWidget(dim_label("Default Format"))
         self.default_format = Segmented([
-            ("mp4", "MP4" if self.v2 else ".mp4", ""),
-            ("gif", "GIF" if self.v2 else ".gif", ""),
-            ("png", "PNG" if self.v2 else ".png", ""),
+            ("mp4", "MP4", ""),
+            ("gif", "GIF", ""),
+            ("png", "PNG", ""),
             ("copy", "Original", "Source container, no re-encoding"),
         ])
         self.default_format.selected.connect(lambda v: config.set("default_format", v))
-        self.default_format.setProperty("v2SettingsChoices", self.v2)
+        self.default_format.setProperty("v2SettingsChoices", True)
         self._settings_body.addWidget(self.default_format)
         self.last_used = CheckBox("Last Used")
         self.last_used.setToolTip("Open files with the format of the last export")
@@ -93,22 +82,21 @@ class SettingsPopover(Popover):
         self._settings_body.addWidget(self.last_used)
         self._section_end()
 
-        if self.v2:
-            self.default_scale = self._section("Default Scale", [
-                *((key, f"{value:.2f}".rstrip("0").rstrip(".") + "×", "")
-                  for key, value in SCALE_PRESETS.items()),
-                ("W", "W", "Use the saved custom width. Uses 1× until a width is entered."),
-            ], "default_scale", last=True)
-            self.default_scale.setObjectName("DefaultScaleChoices")
-            self.default_scale.layout().setSpacing(3)
-            for key in ("1.00", "W"):
-                self.default_scale.buttons[key].setFixedSize(30, 24)
-            self.setFixedWidth(self.V2_WIDTH + 20)
-            self.last_scale_used = CheckBox("Last Used")
-            self.last_scale_used.setToolTip("Open files with the scale of the last successful export")
-            self.last_scale_used.toggled.connect(lambda on: config.set_flag("last_scale_used", on))
-            self._settings_body.addWidget(self.last_scale_used)
-            self._section_end()
+        self.default_scale = self._section("Default Scale", [
+            *((key, f"{value:.2f}".rstrip("0").rstrip(".") + "×", "")
+              for key, value in SCALE_PRESETS.items()),
+            ("W", "W", "Use the saved custom width. Uses 1× until a width is entered."),
+        ], "default_scale", last=True)
+        self.default_scale.setObjectName("DefaultScaleChoices")
+        self.default_scale.layout().setSpacing(3)
+        for key in ("1.00", "W"):
+            self.default_scale.buttons[key].setFixedSize(30, 24)
+        self.setFixedWidth(self.V2_WIDTH + 20)
+        self.last_scale_used = CheckBox("Last Used")
+        self.last_scale_used.setToolTip("Open files with the scale of the last successful export")
+        self.last_scale_used.toggled.connect(lambda on: config.set_flag("last_scale_used", on))
+        self._settings_body.addWidget(self.last_scale_used)
+        self._section_end()
 
         self.save_to = self._section("Export", [
             ("same", "Same Folder", "Save next to the source as name.cut.mp4"),
@@ -118,7 +106,7 @@ class SettingsPopover(Popover):
         # T30: Explorer right-click items, applied at once (Windows only)
         self.explorer: dict[str, CheckBox] = {}
         if context_menu.ENABLED:
-            self._settings_body.addWidget(self._section_label("Explorer Menu"))
+            self._settings_body.addWidget(dim_label("Explorer Menu"))
             for item, title in (("main", "ChikChik!"), ("gif", "ChikChik! → GIF")):
                 box = CheckBox(title)
                 box.setToolTip("Right-click menu of video files")
@@ -128,20 +116,16 @@ class SettingsPopover(Popover):
             self._section_end()
 
         # T33: Updates (mockups Frame 184, 47, 49–52; checkbox instead of Auto | Manual)
-        self._settings_body.addWidget(self._section_label("Updates"))
+        self._settings_body.addWidget(dim_label("Updates"))
         self.update_auto = CheckBox("Check Automatically")
         self.update_auto.setToolTip("Once a day when ChikChik starts")
         self.update_auto.toggled.connect(lambda on: config.set_flag("update_auto", on))
         self._settings_body.addWidget(self.update_auto)
 
-        if self.v2:
-            self._section_end()
-            self.body.setContentsMargins(0, 0, 0, 0)
-            self._settings_body.setContentsMargins(12, 9, 12, 12)
-        else:
-            self._settings_body.addSpacing(14)
-        separator = "\n" if self.v2 else " · "
-        version = dim_label(separator.join(filter(None, (f"{APP_NAME} {VERSION}", BUILD))))
+        self._section_end()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self._settings_body.setContentsMargins(12, 9, 12, 12)
+        version = dim_label("\n".join(filter(None, (f"{APP_NAME} {VERSION}", BUILD))))
         version.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._settings_body.addWidget(version)
 
@@ -149,8 +133,7 @@ class SettingsPopover(Popover):
         self._update_state = "idle"     # idle | checking | latest | available | error
         self._update_page = ""
         self.update_button = button()
-        if self.v2:
-            self.update_button.setObjectName("PopoverFooterButton")
+        self.update_button.setObjectName("PopoverFooterButton")
         metrics = self.update_button.fontMetrics()
         self.update_button.setFixedWidth(32 + max(          # fixed: no jump between states
             metrics.horizontalAdvance(t) for t in ("Check for Updates", "Update to 10.10.10")))
@@ -169,12 +152,7 @@ class SettingsPopover(Popover):
         config.changed.connect(self.refresh)
         self.refresh()
 
-    def _section_label(self, title: str) -> QLabel:
-        return dim_label(title) if self.v2 else QLabel(title)
-
     def _settings_section(self) -> QVBoxLayout:
-        if not self.v2:
-            return self.body
         section = QWidget()
         outer = QVBoxLayout(section)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -187,52 +165,29 @@ class SettingsPopover(Popover):
         return layout
 
     def _section_end(self) -> None:
-        if self.v2:
-            line = QFrame()
-            line.setObjectName("PopoverDivider")
-            line.setFixedHeight(1)
-            self._settings_body.parentWidget().layout().addWidget(line)
-            self._settings_body = self._settings_section()
-        else:
-            self._settings_body.addSpacing(10)
+        line = QFrame()
+        line.setObjectName("PopoverDivider")
+        line.setFixedHeight(1)
+        self._settings_body.parentWidget().layout().addWidget(line)
+        self._settings_body = self._settings_section()
 
     def _section(self, title: str, options, key: str, last: bool = False,
                  hint: str = "", encoder: bool = False, gif_encoder: bool = False) -> Segmented:
-        target = self._settings_body
-        if gif_encoder and not self.v2:
-            box = QWidget()
-            target = QVBoxLayout(box)
-            target.setContentsMargins(0, 0, 0, 0)
-            target.setSpacing(6)
-            self._settings_body.addWidget(box)
-            self._gif_v1_box = box
-        label = self._section_label(title)
-        target.addWidget(label)
+        label = dim_label(title)
+        self._settings_body.addWidget(label)
         seg = Segmented(options)
-        seg.setProperty("v2SettingsChoices", self.v2)
+        seg.setProperty("v2SettingsChoices", True)
         seg.selected.connect(lambda value, k=key: self.config.set(k, value))
-        target.addWidget(seg)
+        self._settings_body.addWidget(seg)
         if hint:
-            if self.v2:
-                label.setToolTip(hint)
-                label.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-            else:
-                target.addWidget(dim_label(hint))
+            label.setToolTip(hint)
+            label.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         if encoder:
-            if self.v2:
-                self._encoder_sections.append(self._settings_body.parentWidget())
-            else:
-                self._encoder_titles.append(label)
+            self._encoder_sections.append(self._settings_body.parentWidget())
         if gif_encoder:
-            if self.v2:
-                self._gif_encoder_sections.append(self._settings_body.parentWidget())
-            else:
-                self._gif_encoder_titles.append(label)
+            self._gif_encoder_sections.append(self._settings_body.parentWidget())
         if not last:
-            if gif_encoder and not self.v2:
-                target.addSpacing(10)
-            else:
-                self._section_end()
+            self._section_end()
         return seg
 
     def _explorer_toggled(self, item: str, on: bool) -> None:
@@ -242,35 +197,22 @@ class SettingsPopover(Popover):
             pass
         self.explorer[item].set_checked(context_menu.is_installed(item))
 
-    def set_encoder_enabled(self, enabled: bool) -> None:
-        """Backwards-compatible helper for MP4 encoder section visibility."""
-        self.set_encoder_mode("mp4" if enabled else "none")
-
     def set_encoder_mode(self, mode: str) -> None:
         """Show encoder settings for the active export format ('mp4', 'gif', or 'none')."""
         show_mp4 = mode == "mp4"
         show_gif = mode == "gif"
-        if self.v2:
-            changed = (
-                any(section.isHidden() == show_mp4 for section in self._encoder_sections)
-                or any(section.isHidden() == show_gif for section in self._gif_encoder_sections)
-            )
-            for section in self._encoder_sections:
-                section.setVisible(show_mp4)
-            for section in self._gif_encoder_sections:
-                section.setVisible(show_gif)
-            if changed and self.isVisible():
-                bounds = self.screen().availableGeometry()
-                self._fit_settings_height(bounds.height())
-                self.move(self.x(), max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height())))
-            return
-        for seg in (self.quality, self.speed):
-            seg.setEnabled(show_mp4)
-        for label in self._encoder_titles:
-            label.setProperty("dim", not show_mp4)
-            theme.repolish(label)
-        if self._gif_v1_box is not None:
-            self._gif_v1_box.setVisible(show_gif)
+        changed = (
+            any(section.isHidden() == show_mp4 for section in self._encoder_sections)
+            or any(section.isHidden() == show_gif for section in self._gif_encoder_sections)
+        )
+        for section in self._encoder_sections:
+            section.setVisible(show_mp4)
+        for section in self._gif_encoder_sections:
+            section.setVisible(show_gif)
+        if changed and self.isVisible():
+            bounds = self.screen().availableGeometry()
+            self._fit_settings_height(bounds.height())
+            self.move(self.x(), max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height())))
 
     def refresh(self) -> None:
         for seg, key in ((self.quality, "quality"), (self.gif_quality, "gif_quality"),
@@ -281,11 +223,10 @@ class SettingsPopover(Popover):
         last = self.config.flag("last_used")
         self.last_used.set_checked(last)
         self.default_format.setEnabled(not last)   # the picked one stays highlighted
-        if self.v2:
-            last_scale = self.config.flag("last_scale_used")
-            self.default_scale.set_value(self.config.get("default_scale"))
-            self.last_scale_used.set_checked(last_scale)
-            self.default_scale.setEnabled(not last_scale)
+        last_scale = self.config.flag("last_scale_used")
+        self.default_scale.set_value(self.config.get("default_scale"))
+        self.last_scale_used.set_checked(last_scale)
+        self.default_scale.setEnabled(not last_scale)
         for item, box in self.explorer.items():     # the registry is the truth
             box.set_checked(context_menu.is_installed(item))
         self.update_auto.set_checked(self.config.flag("update_auto"))
@@ -335,19 +276,10 @@ class SettingsPopover(Popover):
         elif self._update_state == "checking":
             self._set_update_button("latest" if ok else "error")
 
-    def eventFilter(self, obj, event) -> bool:
-        if (obj in self._encoder_titles or obj in self._gif_encoder_titles) and obj.toolTip():
-            if event.type() == QEvent.Type.FocusIn:
-                QToolTip.showText(obj.mapToGlobal(obj.rect().bottomLeft()), obj.toolTip(), obj)
-            elif event.type() == QEvent.Type.FocusOut:
-                QToolTip.hideText()
-        return super().eventFilter(obj, event)
-
     def popup_over(self, widget) -> None:
         self.refresh()
         self._reset_update_button()
-        if self.v2:
-            self._fit_settings_height(self._popup_screen(widget).availableGeometry().height())
+        self._fit_settings_height(self._popup_screen(widget).availableGeometry().height())
         super().popup_over(widget)
 
     def _fit_settings_height(self, available: int) -> None:
@@ -457,42 +389,33 @@ class KeyCap(QPushButton):
 
     captured = Signal(str)   # portable text, "" = cleared
 
-    def __init__(self, parent=None, *, v2=False, format_action=False):
-        self.v2 = v2
+    def __init__(self, parent=None, *, format_action=False):
         self.format_action = format_action
         self.capturing = False
         self.portable = ""
         super().__init__(parent)
         self.setProperty("keycap", True)
-        self.setMinimumWidth(24 if v2 else 72)
-        if v2:
-            self.setProperty("v2Keycap", True)
-            self.setFixedHeight(28)
+        self.setMinimumWidth(24)
+        self.setProperty("v2Keycap", True)
+        self.setFixedHeight(28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.clicked.connect(self.start)
 
     def set_key(self, portable: str) -> None:
         self.portable = portable
-        placeholder = self.v2 and self.format_action and not portable
+        placeholder = self.format_action and not portable
         self.setProperty("formatPlaceholder", placeholder)
         self.setText("…" if placeholder else display_key(portable))
-        if self.v2:
-            self.setToolTip(display_key(portable) if portable else "Assign a shortcut")
+        self.setToolTip(display_key(portable) if portable else "Assign a shortcut")
         theme.set_flag(self, "empty", not portable)          # T104: "…" stays dim
 
     def natural_width(self) -> int:
-        """Text + padding (8 px each side) + 2 px air each side, at least 64 px."""
-        if self.v2:
-            if self.property("formatPlaceholder"):
-                return 28
-            return max(28, _keycaps_width(self, _combo_parts(self.text())) + 4)
-        return max(64, self.fontMetrics().horizontalAdvance(self.text()) + 16 + 4)
+        if self.property("formatPlaceholder"):
+            return 28
+        return max(28, _keycaps_width(self, _combo_parts(self.text())) + 4)
 
     def paintEvent(self, event) -> None:
-        if not self.v2:
-            super().paintEvent(event)
-            return
         placeholder = bool(self.property("formatPlaceholder"))
         parts = [] if self.capturing else _combo_parts(self.text())
         _draw_keycaps(self, QPainter(self), parts,
@@ -503,8 +426,6 @@ class KeyCap(QPushButton):
         self.capturing = True
         theme.set_flag(self, "error", False)
         theme.set_flag(self, "capturing", True)
-        if not self.v2:
-            self.setText("")
         self.setFocus()
 
     def stop(self) -> None:
@@ -627,12 +548,9 @@ class _PopoverScrollArea(QScrollArea):
 
 
 class HotkeysPopover(Popover):
-    """T29: width follows the content (16 px at the sides and between the columns),
-    all key caps as wide as the widest one, at most MAX_ROWS rows — then it scrolls."""
+    """Scrollable shortcut reference with editable key caps and a saved height."""
 
     MAX_ROWS = 20            # visible height = 20 key rows (~ the RMB menu), then it scrolls
-    ROW_SPACING = 6
-    LINE_AIR = 16            # B2-2b: air above and below a group line
 
     def __init__(self, config: Config, parent=None):
         super().__init__("Hotkeys", parent)
@@ -643,45 +561,34 @@ class HotkeysPopover(Popover):
 
         content = QWidget()
         self._grid = grid = QGridLayout(content)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(12 if self.v2 else theme.GAP2)
-        row_spacing = 2 if self.v2 else self.ROW_SPACING
-        grid.setVerticalSpacing(row_spacing)
-        label_col = 1 if self.v2 else 0
-        key_col = label_col + 1
-        if self.v2:
-            content.setObjectName("HotkeysContent")
-            grid.setHorizontalSpacing(0)
-            grid.setColumnMinimumWidth(0, 12)
-            grid.setColumnMinimumWidth(3, 15)
-            grid.setColumnStretch(label_col, 1)
-            grid.setContentsMargins(0, 8, 0, 8)
-            content.setFixedWidth(self.V2_WIDTH - 2)
+        grid.setVerticalSpacing(2)
+        label_col, key_col = 1, 2
+        content.setObjectName("HotkeysContent")
+        grid.setHorizontalSpacing(0)
+        grid.setColumnMinimumWidth(0, 12)
+        grid.setColumnMinimumWidth(3, 15)
+        grid.setColumnStretch(label_col, 1)
+        grid.setContentsMargins(0, 8, 0, 8)
+        content.setFixedWidth(self.V2_WIDTH - 2)
         self.caps: dict[str, KeyCap] = {}
-        self._refs: list[QLabel] = []
+        self._refs: list[KeyReference] = []
         self._twice: list[tuple[str, QLabel, QLabel, type]] = []   # (action id, title, keys, kind)
-        self._headers: list[QLabel] = []
         titles = {a.id: a.title for a in HOTKEY_ACTIONS}
         row = 0
         for group, items in GROUPS:
-            if row:                                          # B2-2b: thin line between
-                gap = QWidget()                              # groups, like the RMB menu;
-                lay = QVBoxLayout(gap)                       # 16 px air above and below
-                if self.v2:
-                    # The 24 px keycap has 2 px of air inside its 28 px row.
-                    lay.setContentsMargins(0, 10, 0, 12)
-                else:
-                    pad = self.LINE_AIR - row_spacing
-                    lay.setContentsMargins(0, pad, 0, pad)
+            if row:
+                gap = QWidget()
+                lay = QVBoxLayout(gap)
+                # The 24 px keycap has 2 px of air inside its 28 px row.
+                lay.setContentsMargins(0, 10, 0, 12)
                 line = QFrame()
                 line.setObjectName("PopoverDivider")
                 line.setFixedHeight(1)
                 lay.addWidget(line)
-                grid.addWidget(gap, row, 0, 1, 4 if self.v2 else 2)
+                grid.addWidget(gap, row, 0, 1, 4)
                 row += 1
             header = dim_label(group)                        # T49: grey group header
             grid.addWidget(header, row, label_col, 1, 2)
-            self._headers.append(header)
             row += 1
             for item in items:
                 if isinstance(item, tuple):                  # reference: not a key
@@ -691,7 +598,7 @@ class HotkeysPopover(Popover):
                     label = QLabel(title)
                     grid.addWidget(label, row, label_col)
                     text = "" if isinstance(item, Twice) else keys
-                    ref = KeyReference(text) if self.v2 else dim_label(text)
+                    ref = KeyReference(text)
                     ref.setAlignment(Qt.AlignmentFlag.AlignCenter)   # centred like the caps
                     grid.addWidget(ref, row, key_col, Qt.AlignmentFlag.AlignRight)
                     self._refs.append(ref)
@@ -699,22 +606,19 @@ class HotkeysPopover(Popover):
                         self._twice.append((keys, label, ref, type(item)))
                 else:
                     title = titles[item]
-                    if self.v2:
-                        title = {"fmt_mp4": "Format MP4", "fmt_gif": "Format GIF",
-                                 "fmt_png": "Format PNG"}.get(item, title)
+                    title = {"fmt_mp4": "Format MP4", "fmt_gif": "Format GIF",
+                             "fmt_png": "Format PNG"}.get(item, title)
                     grid.addWidget(self._action_label(title), row, label_col)
-                    cap = KeyCap(v2=self.v2, format_action=item.startswith("fmt_"))
+                    cap = KeyCap(format_action=item.startswith("fmt_"))
                     cap.captured.connect(lambda combo, a=item: self._assign(a, combo))
                     grid.addWidget(cap, row, key_col, Qt.AlignmentFlag.AlignRight)
                     self.caps[item] = cap
                 row += 1
 
-        self.scroll = _PopoverScrollArea() if self.v2 else QScrollArea()
+        self.scroll = _PopoverScrollArea()
         self.scroll.setObjectName("PopoverScroll")
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        if not self.v2:
-            self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.scroll.setWidgetResizable(True)
         self.scroll.setWidget(content)
         self._content = content
@@ -722,46 +626,38 @@ class HotkeysPopover(Popover):
 
         self.message = QLabel(" ")
         self.message.setStyleSheet(f"color: {theme.ERROR_FG};")
-        if self.v2:
-            self.message.setWordWrap(True)
-            self.message.setContentsMargins(12, 0, 12, 0)
-            self.message.hide()
-        else:
-            self.body.addSpacing(4)
+        self.message.setWordWrap(True)
+        self.message.setContentsMargins(12, 0, 12, 0)
+        self.message.hide()
         self.body.addWidget(self.message)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
         reset = button("Reset")
-        if self.v2:
-            reset.setObjectName("PopoverFooterButton")
+        reset.setObjectName("PopoverFooterButton")
         reset.setToolTip("Restore default hotkeys")
         reset.clicked.connect(config.reset_hotkeys)
         footer.addWidget(reset)
         footer.addStretch(1)
-        if self.v2:
-            line = QFrame()
-            line.setObjectName("PopoverDivider")
-            line.setFixedHeight(1)
-            bar = QWidget()
-            bar.setFixedHeight(self.V2_BAR_HEIGHT)
-            bar.setLayout(footer)
-            footer.setContentsMargins(0, 0, 0, 0)
-            self.body.setContentsMargins(0, 0, 0, 0)
-            self.body.addWidget(line)
-            self.body.addWidget(bar)
-        else:
-            self.body.addLayout(footer)
+        line = QFrame()
+        line.setObjectName("PopoverDivider")
+        line.setFixedHeight(1)
+        bar = QWidget()
+        bar.setFixedHeight(self.V2_BAR_HEIGHT)
+        bar.setLayout(footer)
+        footer.setContentsMargins(0, 0, 0, 0)
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.addWidget(line)
+        self.body.addWidget(bar)
 
         self._resize_start: tuple[int, int, int] | None = None
-        self._preferred_height = config.hotkeys_height() if self.v2 else None
+        self._preferred_height = config.hotkeys_height()
         self._resize_edges: dict[QWidget, bool] = {}
-        if self.v2:
-            for from_top in (True, False):
-                edge = QWidget(self)
-                edge.setCursor(Qt.CursorShape.SizeVerCursor)
-                edge.installEventFilter(self)
-                self._resize_edges[edge] = from_top
+        for from_top in (True, False):
+            edge = QWidget(self)
+            edge.setCursor(Qt.CursorShape.SizeVerCursor)
+            edge.installEventFilter(self)
+            self._resize_edges[edge] = from_top
         self._error_timer = QTimer(self)
         self._error_timer.setSingleShot(True)
         self._error_timer.timeout.connect(self._clear_error)
@@ -772,7 +668,7 @@ class HotkeysPopover(Popover):
 
     def _action_label(self, title: str) -> QWidget:
         direction, separator, step = title.partition(" ")
-        if not self.v2 or direction not in ("Forward", "Backward") or not separator:
+        if direction not in ("Forward", "Backward") or not separator:
             return QLabel(title)
         number, _, unit = step.partition(" ")
         if unit not in ("frame", "sec"):
@@ -805,9 +701,8 @@ class HotkeysPopover(Popover):
         self.setFixedHeight(viewport + chrome)
 
     def popup_over(self, widget: QWidget) -> None:
-        if self.v2:
-            self._set_viewport_height(self._preferred_height or self._default_viewport_height(),
-                                      self._popup_screen(widget).availableGeometry().height())
+        self._set_viewport_height(self._preferred_height or self._default_viewport_height(),
+                                  self._popup_screen(widget).availableGeometry().height())
         super().popup_over(widget)
 
     def _default_viewport_height(self) -> int:
@@ -852,39 +747,12 @@ class HotkeysPopover(Popover):
         return super().eventFilter(obj, event)
 
     def _fit(self) -> None:
-        """Caps share the widest width; at most MAX_ROWS key rows of height, then scroll.
-        T68: reference lines are as tall as a key row — same air as the other rows."""
-        if self.v2:
-            for cap in self.caps.values():
-                cap.setFixedWidth(min(118, cap.natural_width()))
-            for ref in self._refs:
-                ref.setFixedWidth(min(118, ref.natural_width()))
-            self._content.adjustSize()
-            if self.isVisible():
-                self.adjustSize()
-            else:
-                self.scroll.setFixedHeight(min(self._content.sizeHint().height(),
-                                               self._preferred_height or self._default_viewport_height()))
-                self.adjustSize()
-            return
-        widest = max([cap.natural_width() for cap in self.caps.values()]
-                     + [ref.fontMetrics().horizontalAdvance(ref.text()) + 20
-                        for ref in self._refs if not ref.isHidden()])
-        row_h = max(cap.sizeHint().height() for cap in self.caps.values())
-        for cap in self.caps.values():
-            cap.setFixedWidth(widest)
-        for ref in self._refs:
-            ref.setFixedSize(widest, row_h)
-        visible = self.MAX_ROWS * row_h + (self.MAX_ROWS - 1) * self._grid.verticalSpacing()
-        self._grid.setContentsMargins(0, 0, 0, 0)
+        for key in (*self.caps.values(), *self._refs):
+            key.setFixedWidth(min(118, key.natural_width()))
         self._content.adjustSize()
-        scrolls = self._content.sizeHint().height() > visible
-        # keys ↔ scrollbar: the same 16 px as between the columns
-        self._grid.setContentsMargins(0, 0, theme.GAP2 if scrolls else 0, 0)
-        self._content.adjustSize()
-        hint = self._content.sizeHint()
-        bar = self.scroll.verticalScrollBar().sizeHint().width() if scrolls else 0
-        self.scroll.setFixedSize(hint.width() + bar, min(hint.height(), visible))
+        if not self.isVisible():
+            self.scroll.setFixedHeight(min(self._content.sizeHint().height(),
+                                           self._preferred_height or self._default_viewport_height()))
         self.adjustSize()
 
     def refresh(self) -> None:
@@ -905,11 +773,8 @@ class HotkeysPopover(Popover):
             cap.show_error(combo)
             self.message.setText(f"{display_key(combo)} is already used by {owner}")
             self.message.show()
-            if self.v2:
-                self._set_viewport_height(self._preferred_height or self._default_viewport_height(),
-                                          self.screen().availableGeometry().bottom() + 1 - self.y())
-            else:
-                self.adjustSize()
+            self._set_viewport_height(self._preferred_height or self._default_viewport_height(),
+                                      self.screen().availableGeometry().bottom() + 1 - self.y())
             self._error_cap = cap
             self._error_timer.start(1800)
             return
@@ -920,7 +785,6 @@ class HotkeysPopover(Popover):
             self._error_cap.clear_error()
             self._error_cap = None
         self.message.setText(" ")
-        if self.v2:
-            self.message.hide()
-            self._set_viewport_height(self._preferred_height or self._default_viewport_height(),
-                                      self.screen().availableGeometry().bottom() + 1 - self.y())
+        self.message.hide()
+        self._set_viewport_height(self._preferred_height or self._default_viewport_height(),
+                                  self.screen().availableGeometry().bottom() + 1 - self.y())

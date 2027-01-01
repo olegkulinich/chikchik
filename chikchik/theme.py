@@ -333,7 +333,6 @@ QPushButton#V2TitleTool {{ background: transparent; padding: 0; border-radius: 1
 QPushButton#V2TitleTool:hover:enabled:!checked,
 QPushButton#V2TitleTool[hovered="true"]:enabled:!checked {{ background: {BUTTON_HOVER}; }}
 QPushButton#V2TitleTool:checked {{ background: {V2_BUTTON_ACTIVE}; }}
-QWidget#TitleStrip {{ background: {WINDOW}; }}
 QPushButton#TitleButton, QPushButton#TitleClose {{
     background: transparent; border: none; border-radius: 0; padding: 0; color: {DIM};
     min-height: 32px; max-height: 32px;
@@ -376,8 +375,9 @@ QWidget#WindowTransport QPushButton#ExportSettings {{
 QWidget#WindowTransport QPushButton#ExportSettings:checked {{ color: {V2_BUTTON_ACCENT}; }}
 QWidget#WindowTransport {{ border-top: 1px solid #3B3B3B; }}
 QWidget#WindowTitle {{ border-bottom: 1px solid #3B3B3B; }}
-QWidget#WindowTransport[emptyCanvas="true"], QWidget#WindowTitle[emptyCanvas="true"],
-QWidget#TitleStrip[emptyCanvas="true"] {{ background: {V2_EMPTY}; border: none; }}
+QWidget#WindowTransport[emptyCanvas="true"], QWidget#WindowTitle[emptyCanvas="true"] {{
+    background: {V2_EMPTY}; border: none;
+}}
 QWidget#WindowTransport QPushButton#WindowExport {{ padding: 0 6px; }}
 QWidget#WindowTransport QPushButton#WindowExport,
 QWidget#WindowTransport QPushButton#ExportSettings {{ background: transparent; }}
