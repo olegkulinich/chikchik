@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import (QEasingCurve, QEvent, QLocale, QMimeData, QObject, QPoint, QPointF, QProcess,
+from PySide6.QtCore import (QEasingCurve, QEvent, QMimeData, QObject, QPoint, QPointF, QProcess,
                             QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation)
 from PySide6.QtGui import (
     QAction,
@@ -19,9 +19,7 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QDesktopServices,
-    QFontMetrics,
     QImage,
-    QIntValidator,
     QKeySequence,
     QPainter,
     QPainterPath,
@@ -38,16 +36,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QPushButton,
     QSpacerItem,
-    QStyle,
-    QStyleOptionButton,
-    QStackedLayout,
     QVBoxLayout,
     QWidget,
-    QWidgetAction,
 )
 
 from . import early_probe
@@ -73,7 +66,6 @@ from .backend import (
     with_fps,
     PRECISE_CONTAINERS,
     PRORES_PROFILES,
-    SCALES,
     AudioTrack,
     CropRect,
     ExportJob,
@@ -120,12 +112,13 @@ from .widgets import (
     Timeline,
     Toast,
     button,
-    dim_label,
     key_tip,
     mac_physical_key,
 )
 
 if TYPE_CHECKING:
+    from PySide6.QtWidgets import QMenu
+
     from .popovers import HotkeysPopover, SettingsPopover
 
 VIDEO_FILTER = ("Video or frame (*.mp4 *.mkv *.mov *.m4v *.avi *.webm *.mts *.ts *.png *.jpg *.jpeg)"
@@ -144,260 +137,6 @@ FORMATS = ("mp4", "gif", "png", "copy")   # T25: same order everywhere; copy = O
 # fewer (was "≤ 60 s visible": too late in a wide window, too early in a narrow one).
 # Intra-only sources (sequences, ProRes…) always seek exactly.
 EXACT_SCRUB_FRAMES_PER_PX = 4.0
-
-
-def _short_track(track) -> str:
-    """T40a: the current track in a few characters — "1 · rus", "None"."""
-    if track is None:
-        return "None"
-    lang = track.language if track.language and track.language != "und" else track.codec
-    return f"{track.number} · {lang}"
-
-
-class MenuRow(QWidget):
-    """Menu item with a dim shortcut on the right (QMenu can't color it)."""
-
-    def __init__(self, menu: QMenu, text: str, hint: str = "", enabled: bool = True,
-                 checked: bool = False, callback=None, check_column: bool = False,
-                 cells: list[tuple[str, int, str, int]] | None = None,
-                 sub: str = "", submenu: bool = False, root: QMenu | None = None,
-                 remove_callback=None, recent_columns: tuple[int, int] | None = None,
-                 folder_callback=None):
-        """`cells` replaces the right side: (text, fixed width, color or "", gap before).
-        `sub` — dim text right after the label (Open Recent: the folder).
-        `submenu` — the row opens a submenu (▸, a click doesn't close the menu).
-        `root` — for rows inside a submenu: the top menu, closed too on click."""
-        super().__init__(menu)
-        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
-        self.setMouseTracking(True)
-        self.menu, self.callback, self.enabled = menu, callback, enabled
-        self.submenu, self.root = submenu, root
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 5, 16, 5)
-        layout.setSpacing(24)
-        label = QLabel(text)
-        self.choice_label = label
-        compact = bool(menu.property("compactMenu"))
-        if compact:
-            self.setMinimumHeight(24)
-            layout.setContentsMargins(11, 0, 11, 0)
-            layout.setSpacing(12)
-        left_check = bool(menu.property("exportChoices"))
-        if left_check:
-            layout.setContentsMargins(8, 5, 12, 5)
-            layout.setSpacing(6)
-            mark = dim_label("✓" if checked else "")
-            mark.setFixedWidth(12)
-            self.choice_mark = mark
-            layout.addWidget(mark)
-        if not enabled:
-            if compact:
-                label.setStyleSheet("color: #7F7F7F;")
-            else:
-                label.setProperty("dim", True)
-        if recent_columns:
-            layout.setContentsMargins(6, 5, 14, 5)
-            layout.setSpacing(8)
-            shortcut = self._recent_shortcut = dim_label(hint)
-            shortcut.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self._recent_remove = self._remove_button(text, remove_callback)
-            self._recent_remove.setFixedWidth(16)
-            policy = self._recent_remove.sizePolicy()
-            policy.setRetainSizeWhenHidden(True)
-            self._recent_remove.setSizePolicy(policy)
-            self._recent_remove.hide()
-            layout.addWidget(self._recent_remove)
-            layout.addWidget(label)
-            name_width, folder_width = recent_columns
-            label.setFixedWidth(name_width)
-            folder = dim_label(sub)
-            folder.setFixedWidth(folder_width)
-            layout.addWidget(folder)
-            trailing = QWidget(self)
-            shortcut.setFixedWidth(92)
-            self._recent_trailing = QStackedLayout(trailing)
-            layout.addWidget(trailing)
-            self._recent_trailing.addWidget(shortcut)
-            show_folder = button()
-            show_folder.setObjectName("RecentFolder")
-            show_folder.setAccessibleName("Show in Folder")
-            action_layout = QHBoxLayout(show_folder)
-            action_layout.setContentsMargins(0, 0, 0, 0)
-            action_layout.setSpacing(6)
-            action_layout.addStretch()
-            action_label = QLabel("Show in Folder", show_folder)
-            action_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            action_layout.addWidget(action_label)
-            action_layout.addWidget(_IconGlyph(show_folder, "folder", QSize(15, 16)))
-            show_folder.setMinimumWidth(action_layout.minimumSize().width())
-            show_folder.clicked.connect(folder_callback)
-            self._recent_trailing.addWidget(show_folder)
-            return
-        layout.addWidget(label)
-        layout.addStretch(1)
-        if submenu:
-            right = QHBoxLayout()
-            right.setSpacing(8)
-            if hint:
-                right.addWidget(dim_label(hint))     # the current choice (T40a)
-            arrow = QLabel("▸")
-            if not enabled:
-                arrow.setProperty("dim", True)
-            right.addWidget(arrow)
-            layout.addLayout(right)
-            return
-        if cells is not None:
-            right = QHBoxLayout()
-            right.setSpacing(0)
-            for index, (cell_text, width, color, gap) in enumerate(cells):
-                right.addSpacing(gap)
-                cell = QLabel(cell_text)
-                cell.setFixedWidth(width)
-                if left_check and index == 0:
-                    cell.setContentsMargins(2, 0, 0, 0)
-                cell.setAlignment((Qt.AlignmentFlag.AlignLeft if left_check else Qt.AlignmentFlag.AlignRight)
-                                  | Qt.AlignmentFlag.AlignVCenter)
-                if color:
-                    cell.setStyleSheet(f"color: {color};")
-                right.addWidget(cell)
-            layout.addLayout(right)
-            return
-        right = QHBoxLayout()
-        right.setSpacing(8)              # hint and ✓ sit closer than text and hint
-        if hint and (check_column or not checked):
-            right.addWidget(dim_label(hint))
-        if (checked or check_column) and not left_check:
-            check = QLabel("✓" if checked else "")
-            if check_column:
-                check.setFixedWidth(10)
-            right.addWidget(check)
-        layout.addLayout(right)
-
-    @staticmethod
-    def _remove_button(text: str, callback) -> QPushButton:
-        remove = button("×", tooltip="Remove from Open Recent")
-        remove.setObjectName("RecentRemove")
-        remove.setAccessibleName(f"Remove {text} from Open Recent")
-        remove.setFixedSize(20, 20)
-        remove.clicked.connect(callback)
-        return remove
-
-    def set_recent_shortcut(self, text: str) -> None:
-        self._recent_shortcut.setText(text)
-
-    def set_hot(self, hot: bool) -> None:
-        if hasattr(self, "_recent_remove"):
-            self._recent_remove.setVisible(hot)
-            self._recent_trailing.setCurrentIndex(int(hot))
-        self.update()
-
-    # Highlight = the menu's "hot" row, set by a cursor poll (_MenuHover): Qt's hover,
-    # leave and activeAction go stale once submenus open and grab the mouse (#12).
-    def paintEvent(self, event):
-        if self.enabled and getattr(self.menu, "_hot_row", None) is self:
-            from PySide6.QtGui import QColor, QPainter
-            p = QPainter(self)
-            p.fillRect(self.rect(), QColor(theme.BUTTON_HOVER))
-            p.end()
-
-    def mouseReleaseEvent(self, event):
-        if self.submenu:
-            return                               # Qt opens the submenu on hover
-        if self.enabled and event.button() == Qt.MouseButton.LeftButton:
-            if self.menu.property("exportChoices"):
-                self.menu.setProperty("pickedChoice", True)
-            self.menu.close()
-            if self.root is not None:
-                self.root.close()
-            if self.callback:
-                QTimer.singleShot(0, self.callback)
-
-
-class _DropDownMenu(QMenu):
-    def __init__(self, parent, trigger):
-        super().__init__(parent)
-        self._trigger = trigger
-        self.export_target: QPushButton | None = None
-        self._export_pressed = False
-
-    def _over_export(self, point: QPoint) -> bool:
-        target = self.export_target
-        return (target is not None and target.isVisible() and target.isEnabled()
-                and target.rect().contains(target.mapFromGlobal(point)))
-
-    def mousePressEvent(self, event) -> None:
-        global_pos = event.globalPosition().toPoint()
-        if event.button() == Qt.MouseButton.LeftButton and self._over_export(global_pos):
-            self._export_pressed = True
-            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
-            event.accept()
-            return
-        point = self._trigger.mapFromGlobal(global_pos)
-        if (event.button() == Qt.MouseButton.LeftButton
-                and self._trigger.rect().contains(point)):
-            # Qt would otherwise send the dismissing click back to the button.
-            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
-            event.accept()
-            self.close()
-            return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if self._export_pressed and event.button() == Qt.MouseButton.LeftButton:
-            self._export_pressed = False
-            activate = self._over_export(event.globalPosition().toPoint())
-            target = self.export_target
-            event.accept()
-            self.close()  # Apply pending W before invoking Export.
-            if activate and target is not None:
-                QTimer.singleShot(0, target, target.click)
-            return
-        super().mouseReleaseEvent(event)
-
-
-class _MenuHover:
-    """Exactly one lit row per menu: the enabled row under the cursor; with the cursor
-    elsewhere — the row whose submenu is open; otherwise none. Polled while shown."""
-
-    def __init__(self, menu: QMenu):
-        self.menu = menu
-        self.timer = QTimer(menu)
-        self.timer.setInterval(30)
-        self.timer.timeout.connect(self.tick)
-        menu.aboutToShow.connect(self._start)
-        menu.aboutToHide.connect(self._stop)
-        menu._hot_row = None
-
-    def _start(self):
-        self.timer.start()
-
-    def _stop(self):
-        self.timer.stop()
-        self._set(None)
-
-    def tick(self):
-        pos = QCursor.pos()
-        hot = None
-        open_owner = None
-        for row in self.menu.findChildren(MenuRow):
-            if row.menu is not self.menu or not row.isVisible():
-                continue
-            if row.enabled and row.rect().contains(row.mapFromGlobal(pos)):
-                hot = row
-            sub = getattr(row, "sub_menu", None)
-            if sub is not None and sub.isVisible():
-                open_owner = row
-        self._set(hot or open_owner)
-
-    def _set(self, row):
-        old = getattr(self.menu, "_hot_row", None)
-        if old is row:
-            return
-        self.menu._hot_row = row
-        if old is not None:
-            old.set_hot(False)
-        if row is not None:
-            row.set_hot(True)
 
 
 class _Reveal:
@@ -2248,114 +1987,10 @@ class MainWindow(QMainWindow):
         self.toast.show_message(f"Volume {volume}%", action=False, ms=1200)
 
     # ============================================================== menu
-    def _new_menu(self, *, trigger=None, parent=None) -> QMenu:
-        menu = _DropDownMenu(self, trigger) if trigger is not None else QMenu(self)
-        if parent is not None:
-            parent.destroyed.connect(menu.deleteLater)
-        menu.setObjectName("V2DropDown")
-        menu.setWindowFlags(menu.windowFlags() | Qt.WindowType.FramelessWindowHint
-                            | Qt.WindowType.NoDropShadowWindowHint)
-        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        menu._hover = _MenuHover(menu)
-        return menu
+    def show_menu(self, pos: QPoint) -> None:
+        from .menus import show_menu
 
-    @staticmethod
-    def _menu_header(menu: QMenu, text: str) -> None:
-        header = QWidgetAction(menu)
-        label = dim_label(text)
-        label.setParent(menu)
-        label.setContentsMargins(11, 4, 11, 2)
-        header.setDefaultWidget(label)
-        menu.addAction(header)
-
-    @staticmethod
-    def _menu_choice(menu: QMenu, text: str, checked: bool, callback, enabled: bool = True,
-                     hint: str = "", check_column: bool = False, root: QMenu | None = None) -> None:
-        action = QWidgetAction(menu)
-        action.setDefaultWidget(MenuRow(menu, text, hint, enabled, checked=checked,
-                                        callback=callback, check_column=check_column, root=root))
-        menu.addAction(action)
-
-    def show_menu(self, pos) -> None:
-        menu = self._new_menu()
-        menu.setProperty("compactMenu", True)
-        loaded = self.info is not None and self.worker is None
-
-        def row(key: str, enabled: bool = True, title: str = ""):
-            default_title, shortcut = MENU_SHORTCUTS[key]
-            title = title or default_title
-            action = QWidgetAction(menu)
-            action.setDefaultWidget(MenuRow(menu, title, display_key(shortcut), enabled,
-                                            callback=self._menu_handlers[key]))
-            menu.addAction(action)
-
-        def submenu_row(title: str, hint: str, sub: QMenu, enabled: bool = True):
-            action = QWidgetAction(menu)
-            menu_row = MenuRow(menu, title, hint, enabled, submenu=True)
-            action.setDefaultWidget(menu_row)
-            action.setEnabled(enabled)
-            if enabled:
-                action.setMenu(sub)
-                menu_row.sub_menu = sub
-            menu.addAction(action)
-
-        row("hotkeys")
-        row("settings")
-        menu.addSeparator()
-        row("open", self.worker is None)
-        row("copy_frame", self.info is not None)
-        row("export", loaded)                                               # T42
-        row("export_to", loaded)
-        menu.addSeparator()                                                 # T29
-        self._menu_header(menu, "View")
-        row("fit", self.info is not None, title="Fit Video")
-        row("actual_size", self.info is not None)
-        row("fit_window", self.info is not None and not self._fullscreen, title="Fit Window")
-        # Toggles name what a click will do (Fullscreen ↔ Exit Fullscreen) — no checkmarks
-        self._menu_choice(menu, "Exit Fullscreen" if self._fullscreen else "Fullscreen", False,
-                          self.toggle_fullscreen,
-                          hint=self._key_text("fullscreen"),
-                          check_column=False)
-        # T27: names say what a click does
-        row("hide_ui", title="Show UI" if self._ui_mode == "hidden" else "Hide UI")
-        row("pin", title="Unpin" if self._pinned() else "Pin on Top")      # T45
-        if self.info is not None and (self.info.audio or self.info.subtitles):
-            # T40a: tracks in submenus (films can carry 20 subtitle tracks); the row shows
-            # the current choice. Each row only when the file has such tracks (no sound —
-            # no Audio Track and no Mute, as with Subtitles).
-            idle = self.worker is None
-            menu.addSeparator()
-            if self.info.audio:
-                audio = self._new_menu(parent=menu)
-                audio.setProperty("compactMenu", True)
-                tracks: list[AudioTrack | None] = [*self.info.audio, None]
-                for track in tracks:
-                    self._menu_choice(audio, track.label() if track else "None",
-                                      track == self.audio, lambda t=track: self.set_audio(t),
-                                      idle, root=menu)
-                submenu_row("Audio Track", _short_track(self.audio), audio)
-                # T111: names what a click does (principle 10), key follows remapping
-                self._menu_choice(menu, "Unmute" if self._muted else "Mute", False,
-                                  self.toggle_mute, hint=self._key_text("mute"))
-            if self.info.subtitles:
-                subs_menu = self._new_menu(parent=menu)
-                subs_menu.setProperty("compactMenu", True)
-                subs: list[SubtitleTrack | None] = [None, *self.info.subtitles]
-                for sub in subs:
-                    self._menu_choice(subs_menu, sub.label() if sub else "None",
-                                      sub == self.subtitle, lambda s=sub: self.set_subtitle(s),
-                                      idle, root=menu)
-                submenu_row("Subtitles", _short_track(self.subtitle), subs_menu)
-        menu.addSeparator()
-        row("quit")
-        menu.setFixedWidth(200)
-        menu.aboutToHide.connect(menu.deleteLater)
-        screen = QApplication.screenAt(pos) or self.screen()
-        height = menu.sizeHint().height()
-        bounds = screen.availableGeometry()
-        if pos.y() + height > bounds.bottom() and pos.y() - height >= bounds.top():
-            pos = QPoint(pos.x(), pos.y() - height)
-        menu.popup(pos)
+        show_menu(self, pos)
 
     def contextMenuEvent(self, event) -> None:
         self.show_menu(event.globalPos())
@@ -2402,61 +2037,9 @@ class MainWindow(QMainWindow):
         return [p for p in items if current is None or not same_path(p, current)][:self.RECENT_SHOWN]
 
     def _recent_menu(self, *, trigger=None) -> QMenu:
-        sub = self._new_menu(trigger=trigger)
-        # The popup must own the hint. On Windows a hint owned by the
-        # main window can raise that window over a still-active menu.
-        sub._recent_tooltip = _V2ToolTip(sub)
+        from .menus import recent_menu
 
-        def show_folder(path: Path) -> None:
-            sub.close()
-            self._reveal_file(path)
-
-        metrics = QFontMetrics(self.font())
-        shortcut = display_key(MENU_SHORTCUTS["open_recent"][1])
-        columns = (190, min(245, max(120, self.width() - 370)))
-        actions: dict[Path, QWidgetAction] = {}
-
-        def remove(path: Path) -> None:
-            action = actions.pop(path, None)
-            if action is None:
-                return
-            self.config.remove_recent(str(path))
-            sub._recent_tooltip.dismiss()
-            sub._hover._set(None)
-            items = self._recent()
-            if not items:
-                sub.close()
-            sub.removeAction(action)
-            action.deleteLater()
-            if items:
-                for i, remaining in enumerate(items):
-                    if remaining not in actions:
-                        add_row(remaining, shortcut if i == 0 else "")
-                actions[items[0]].defaultWidget().set_recent_shortcut(shortcut)
-                sub.resize(sub.sizeHint())
-                sub._hover.tick()
-            self._sync_window_recents()
-
-        def queue_remove(path: Path) -> None:
-            QTimer.singleShot(0, sub, lambda: remove(path))
-
-        def add_row(path: Path, hint: str) -> None:
-            folder = metrics.elidedText(str(path.parent), Qt.TextElideMode.ElideMiddle, columns[1])
-            name = metrics.elidedText(path.name, Qt.TextElideMode.ElideMiddle, columns[0])
-            action = QWidgetAction(sub)
-            row = MenuRow(sub, name, hint,
-                          callback=lambda: self.open_recent(path),
-                          sub=folder,
-                          remove_callback=lambda: queue_remove(path),
-                          recent_columns=columns, folder_callback=lambda: show_folder(path))
-            action.setDefaultWidget(row)
-            row.setToolTip(str(path))
-            actions[path] = action
-            sub.addAction(action)
-
-        for i, path in enumerate(self._recent()):
-            add_row(path, shortcut if i == 0 else "")
-        return sub
+        return recent_menu(self, trigger=trigger, make_tooltip=_V2ToolTip, make_icon=_IconGlyph)
 
     def open_recent(self, path: Path | None = None) -> None:
         """Ctrl+Shift+O opens the top one — the previous file, so pressing it again
@@ -3816,24 +3399,16 @@ class MainWindow(QMainWindow):
         self._show_format()
 
     def _format_clicked(self) -> None:
+        from .menus import show_format_menu
+
         self._show_format()          # the click itself must not toggle
-        menu = self._new_menu(trigger=self.format_button)
-        menu.setProperty("exportChoices", True)
-        idle = self.worker is None
-        reencode = self._needs_reencode()
-        for fmt in FORMATS:
-            blocked = fmt == "copy" and reencode and not self._prores_original()
-            label = "Original" if fmt == "copy" else fmt.upper()
-            self._menu_choice(menu, label, fmt == self.fmt,
-                              lambda f=fmt: self.set_format(f), idle and not blocked,
-                              check_column=True)
-        menu.setMinimumWidth(self.format_button.width())
-        height = menu.sizeHint().height()
-        self._exec_export_menu(menu, self.format_button, height)
+        show_format_menu(self, FORMATS)
 
     # ============================================================= scale
     def _scale_clicked(self) -> None:
-        self._show_scale_menu()
+        from .menus import show_scale_menu
+
+        show_scale_menu(self, format_scale)
 
     def _output_size(self, scale: float) -> tuple[int, int] | None:
         if self.info is None:
@@ -3864,187 +3439,9 @@ class MainWindow(QMainWindow):
         return width, height
 
     def _add_custom_scale_row(self, menu: QMenu, resolution_width: int, key_width: int) -> None:
-        row = QWidget(menu)
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(8, 3, 12, 3)
-        layout.setSpacing(6)
-        mark = dim_label("✓" if self._scale_width is not None else "")
-        mark.setFixedWidth(12)
-        layout.addWidget(mark)
-        choose_width = button("W")
-        choose_width.setObjectName("CustomScaleChoice")
-        choose_width.setAccessibleName("Use custom export width")
-        layout.addWidget(choose_width, 1)
+        from .menus import add_custom_scale_row
 
-        # Extend the pill left by the additional padding, keeping its text in the column.
-        column_width = resolution_width + 5
-        field = Field("", column_width, row)
-        field.setProperty("customScale", True)
-        field.scrub_while_editing = True
-        field.layout().setContentsMargins(6, 0, 6, 0)
-        field.layout().setSpacing(0)
-        width = field.edit
-        width.setObjectName("CustomScaleWidth")
-        width.setAccessibleName("Export width in pixels")
-        width.setToolTip("Width in pixels. Enter applies. Use the wheel, arrow keys or middle drag to adjust.")
-        actual_size = self._output_size(1.0)
-        max_width = actual_size[0] if actual_size else 1
-        validator = QIntValidator(1, 2147483647, width)
-        locale = validator.locale()
-        locale.setNumberOptions(QLocale.NumberOption.RejectGroupSeparator)
-        validator.setLocale(locale)
-        width.setValidator(validator)
-        width.setMaxLength(10)
-        width.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        if sys.platform == "darwin":
-            # Match the adjacent QLabel baseline. At 1x Cocoa rounds the
-            # line edit's vertical center down by one pixel for an even box.
-            width.setFixedHeight(field.height() - int(self.devicePixelRatioF() < 1.5))
-        height = dim_label("")
-        height.setStyleSheet("color: #949494;")
-        height.setCursor(Qt.CursorShape.SizeHorCursor)
-        height.installEventFilter(field)
-        field.layout().addWidget(height)
-        slot = QWidget(row)
-        slot.setFixedWidth(column_width)
-        slot_layout = QHBoxLayout(slot)
-        slot_layout.setContentsMargins(0, 0, 0, 0)
-        slot_layout.addWidget(field)
-        slot_layout.addStretch()
-        right = QHBoxLayout()
-        right.setSpacing(0)
-        right.addWidget(slot)
-        if key_width:
-            right.addSpacing(key_width + 14)
-        layout.addLayout(right)
-        row.setEnabled(self._editable())
-
-        def update(text: str) -> None:
-            size = self._custom_output_size(min(int(text), max_width)) if width.hasAcceptableInput() else None
-            height.setText(f"×{size[1]}" if size else "×—")
-            height_width = height.sizeHint().width()
-            edit_width = width.fontMetrics().horizontalAdvance(text or "0") + 3
-            width.setFixedWidth(min(max(12, column_width - 12 - height_width), edit_width))
-            field.setFixedWidth(min(column_width, width.width() + height_width + 12))
-            height.setToolTip(f"Output: {size[0]} × {size[1]} px" if size else "")
-
-        size = self._output_size(self.scale)
-        start = self._scale_width or self.config.custom_width() or (size[0] if size else None)
-        value = min(start, max_width) if start is not None else 1
-        width.textChanged.connect(update)
-        field.setText(str(value) if start is not None else "")
-        pending_text: str | None = None
-
-        def remember_edit(text: str) -> None:
-            nonlocal pending_text
-            pending_text = text
-
-        width.textEdited.connect(remember_edit)
-
-        def stage(text: str) -> None:
-            nonlocal value
-            valid = width.hasAcceptableInput()
-            field.set_error(not valid)
-            if valid:
-                value = min(int(text), max_width)
-                field.setText(str(value))
-
-        def apply(steps: int, coarse: bool) -> None:
-            nonlocal value, pending_text
-            pending_text = None
-            previous = value
-            value = max(1, min(max_width, value + steps * (10 if coarse else 1)))
-            text = str(value)
-            field.setText(text)
-            width.setText(text)
-            preferred = self._scale_width or self.config.custom_width()
-            retain = value == previous and preferred is not None and min(preferred, max_width) == value
-            self.set_scale(1.0, width=preferred if retain else value)
-            mark.setText("✓")
-            for action in menu.actions():
-                item = action.defaultWidget()
-                if isinstance(item, MenuRow):
-                    item.choice_mark.clear()
-
-        def commit(text: str) -> bool:
-            if validator.validate(text, len(text))[0] != QIntValidator.State.Acceptable:
-                return False
-            requested = int(text)
-            preferred = self._scale_width or self.config.custom_width()
-            if preferred is not None and requested == min(preferred, max_width):
-                requested = preferred
-            self.set_scale(1.0, width=requested)
-            return True
-
-        def confirm() -> None:
-            nonlocal pending_text
-            if commit(width.text()):
-                pending_text = None
-                menu.close()
-
-        def cancel() -> None:
-            nonlocal pending_text
-            pending_text = None
-            menu.close()
-
-        def finish() -> None:
-            field.cancel_mouse_scrub()
-            if pending_text is not None and not menu.property("pickedChoice"):
-                commit(pending_text)
-
-        field.committed.connect(stage)
-        field.nudged.connect(apply)
-        choose_width.clicked.connect(confirm)
-        width.returnPressed.connect(confirm)
-        width.escaped.connect(cancel)
-        menu.aboutToHide.connect(finish)
-        action = QWidgetAction(menu)
-        action.setDefaultWidget(row)
-        menu.addAction(action)
-
-    def _show_scale_menu(self) -> None:
-        """Keep the resolution and shortcut columns aligned across scale choices."""
-        menu = self._new_menu(trigger=self.scale_button)
-        menu.setProperty("exportChoices", True)
-        keys = {value: display_key(self.config.hotkey(action_id))
-                for action_id, value in SCALE_HOTKEYS.items()
-                if self.config.hotkey(action_id)}
-        sizes = {value: self._output_size(value) for value in SCALES}
-        res_text = {v: f"{s[0]}×{s[1]}" if s else "" for v, s in sizes.items()}
-        metrics = QFontMetrics(self.font())
-        res_width = max((metrics.horizontalAdvance(t) for t in res_text.values()), default=0)
-        key_width = max((metrics.horizontalAdvance(k) for k in keys.values()), default=0)
-        res_width = max(res_width, metrics.horizontalAdvance("0000×0000") + 12)
-        for value in SCALES:
-            cells = [(res_text[value], res_width, theme.DIM, 0)]
-            if key_width:
-                cells.append((keys.get(value, ""), key_width, theme.HOTKEY_DIM, 14))
-            action = QWidgetAction(menu)
-            action.setDefaultWidget(MenuRow(
-                menu, format_scale(value), checked=self._scale_width is None and value == self.scale, enabled=self.worker is None,
-                callback=lambda v=value: self.set_scale(v), cells=cells))
-            menu.addAction(action)
-        menu.export_target = self.export_button
-        self._add_custom_scale_row(menu, res_width, key_width)
-        menu.setMinimumWidth(self.scale_button.width())
-        height = menu.sizeHint().height()
-        self._exec_export_menu(menu, self.scale_button, height)
-
-    def _exec_export_menu(self, menu: QMenu, trigger: QPushButton, height: int) -> None:
-        theme.set_flag(trigger, "popupOpen", True)
-        try:
-            option = QStyleOptionButton()
-            trigger.initStyleOption(option)
-            content = trigger.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, trigger)
-            action = menu.actions()[0]
-            row = action.defaultWidget()
-            action_rect = menu.actionGeometry(action)
-            row.layout().activate()
-            x = content.left() - action_rect.left() - row.choice_label.x()
-            menu.exec(trigger.mapToGlobal(QPoint(x, -height - theme.HGAP)))
-        finally:
-            theme.set_flag(trigger, "popupOpen", False)
-            menu.deleteLater()
+        add_custom_scale_row(self, menu, resolution_width, key_width)
 
     def set_scale(self, value: float, *, width: int | None = None) -> None:
         self.scale = value
@@ -5834,15 +5231,10 @@ class MainWindow(QMainWindow):
     def _error(self, title: str, text: str) -> None:
         if self._early_audio_token is not None:
             self.video._finish_audio_swap(self._early_audio_token)
-        box = QMessageBox(QMessageBox.Icon.NoIcon, title, text, QMessageBox.StandardButton.Ok, self)
-        box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard
-        )
-        for label in box.findChildren(QLabel):
-            label.setWordWrap(True)
-        box.exec()
+
+        from .menus import show_error
+
+        show_error(self, title, text)
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
