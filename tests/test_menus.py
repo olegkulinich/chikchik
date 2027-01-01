@@ -296,7 +296,9 @@ class MenuTests(unittest.TestCase):
             dialogs.append(box)
             w.video._finish_audio_swap.assert_called_once_with(w._early_audio_token)
             self.assertIs(box.parentWidget(), w)
-            self.assertEqual((box.windowTitle(), box.text()), ("Open", text))
+            # QMessageBox ignores the window title on macOS, even offscreen.
+            self.assertEqual(box.windowTitle(), "" if sys.platform == "darwin" else "Open")
+            self.assertEqual(box.text(), text)
             self.assertEqual(box.textFormat(), Qt.TextFormat.PlainText)
             self.assertEqual(box.textInteractionFlags(), Qt.TextInteractionFlag.TextSelectableByMouse
                              | Qt.TextInteractionFlag.TextSelectableByKeyboard)
