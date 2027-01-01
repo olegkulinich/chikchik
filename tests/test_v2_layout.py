@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from chikchik import config, main_window, win_frame
+from chikchik import config, main_window, win_frame, window_chrome
 from chikchik.popovers import HotkeysPopover, SettingsPopover
 from chikchik.widgets import portable_combo
 
@@ -102,6 +102,7 @@ class LayoutTests(unittest.TestCase):
                         view.toggle_hide_ui.assert_not_called()
 
     @patch.object(main_window, "sys", SimpleNamespace(platform="win32"))
+    @patch.object(window_chrome, "sys", SimpleNamespace(platform="win32"))
     @patch.object(win_frame, "caption_button_width", return_value=138)
     def test_hidden_caption_state_and_vertical_moves(self, _width):
         class Window(main_window.MainWindow):
@@ -111,7 +112,7 @@ class LayoutTests(unittest.TestCase):
         view = Window()
         view._central = QWidget(view)
         view.panels = QWidget(view._central)
-        view._window_title = title = main_window._WindowTitle(view, QPushButton(), QPushButton())
+        view._window_title = title = window_chrome._WindowTitle(view, QPushButton(), QPushButton())
         view._ui_ready = view._overlay = True
         view._mac_poll_suspended = view._clip_hide_ui = False
         view._mac_fullscreen_observer = None
@@ -141,6 +142,76 @@ class LayoutTests(unittest.TestCase):
                     self.assertTrue(title.isHidden())
                     self.assertEqual((button.accessibleName(), button.toolTip()), (label, tip))
 
+    def make_title(self, platform):
+        view = QMainWindow()
+        view._central = QWidget(view)
+        view._show_window_recents = Mock()
+        view._minimize_from_title = Mock()
+        view.toggle_fullscreen = Mock()
+        view._windows_caption = view._fullscreen = view._overlay = False
+        view._mac_v2_overlay_title = lambda: view._overlay
+        view._mac_fullscreen_observer = None
+        with patch.object(window_chrome, "sys", SimpleNamespace(platform=platform)):
+            title = window_chrome._WindowTitle(view, QPushButton(), QPushButton())
+        title.resize(960, title.HEIGHT)
+        return view, title
+
+    def test_title_recents_and_filename(self):
+        view, title = self.make_title("linux")
+        title.set_title("", False, True, empty=True)
+        self.assertTrue(title.trigger.isHidden())
+        name = "A & B <1>.mp4"
+        title.set_title(name, False, True, empty=False)
+        self.assertIn("A &amp; B &lt;1&gt;", title.caption.text())
+        self.assertTrue(title.chevron.isHidden())
+        self.assertFalse(title.trigger.isEnabled())
+        long_name = "frame" * 100 + ".mov"
+        for idle in (False, True):
+            title.set_title(long_name, True, idle, empty=False)
+            self.assertEqual(title.trigger.accessibleName(), long_name)
+            self.assertEqual(title.trigger.toolTip(), long_name)
+            self.assertIn(".mov", title.caption.text())
+            self.assertNotIn("frame" * 100, title.caption.text())
+            self.assertFalse(title.chevron.isHidden())
+            self.assertEqual(title.trigger.isEnabled(), idle)
+            title.trigger.click()
+        view._show_window_recents.assert_called_once()
+
+    def test_mac_overlay_caption_lights(self):
+        view, title = self.make_title("darwin")
+        self.assertTrue(title._caption_lights.isHidden())
+        view._overlay = True
+        light = title._fullscreen_light
+        for full, glyph, label in ((True, "exit", "Exit Fullscreen"), (False, "enter", "Enter Fullscreen")):
+            view._fullscreen = full
+            title._place_controls()
+            self.assertFalse(title._caption_lights.isHidden())
+            self.assertEqual((light.glyph, light.accessibleName(), light.toolTip()), (glyph, label, label))
+        light.click()
+        view.toggle_fullscreen.assert_called_once()
+        view._overlay = False
+        title._place_controls()
+        self.assertTrue(title._caption_lights.isHidden())
+        self.assertTrue(title._caption_alignment.isActive())
+
+    @patch.object(win_frame, "caption_button_width", return_value=139)
+    def test_caption_hit_targets(self, _width):
+        view, title = self.make_title("win32")
+        view._windows_caption = True
+        title._place_controls()
+        start = title.width() - 139
+        for hit in (win_frame.HTMINBUTTON, win_frame.HTMAXBUTTON, win_frame.HTCLOSE):
+            rect = title._caption_buttons[hit].geometry()
+            self.assertEqual(rect.left(), start)
+            self.assertEqual(title.caption_hit_at(rect.topLeft()), hit)
+            self.assertEqual(title.caption_hit_at(rect.bottomRight()), hit)
+            self.assertTrue(title.over_button(rect.center()))
+            start = rect.right() + 1
+        self.assertEqual(start, title.width())
+        view._windows_caption = False
+        title._place_controls()
+        self.assertEqual(title.caption_hit_at(rect.center()), 0)
+
     def test_popovers_without_parent_layout_flag(self):
         parent = QWidget()
         parent.time_field = SimpleNamespace(clickable_prefix=True)
@@ -162,6 +233,7 @@ class LayoutTests(unittest.TestCase):
                 self.assertEqual(section.isHidden(), mode != "gif")
 
     @patch.object(main_window, "USE_IOSURFACE", False)
+    @patch.object(window_chrome, "USE_IOSURFACE", False)
     def test_overlay_reuses_bars_and_cancels_fades(self):
         # Use the real Qt layout and reveal animations without an mpv surface.
         central = QWidget()
@@ -170,8 +242,8 @@ class LayoutTests(unittest.TestCase):
         for widget in (title, video, panels):
             root.addWidget(widget)
         title._place_controls = lambda: None
-        top = main_window._Reveal(central, title, "title", "top", shown=True)
-        bottom = main_window._Reveal(central, panels, "panel", "bottom", shown=True)
+        top = window_chrome._Reveal(central, title, "title", "top", shown=True)
+        bottom = window_chrome._Reveal(central, panels, "panel", "bottom", shown=True)
         view = SimpleNamespace(
             _central=central, _root=root, _window_title=title, panels=panels,
             _title_reveal=top, _panels_reveal=bottom, _overlay=False,
