@@ -103,9 +103,15 @@ if ENABLED:
 VK_OEM_5 = 0xDC          # the physical \\ | key on Windows, whatever the layout
 
 
-def is_backslash_key(event) -> bool:
-    """The physical Hide UI key can produce | (EN) or / (RU) with Shift."""
-    return ENABLED and event.nativeVirtualKey() == VK_OEM_5
+def is_hide_ui_shortcut(event) -> bool:
+    """Reserve only Ctrl+backslash and its Shift variant (| on EN, / on RU)."""
+    if not ENABLED or event.nativeVirtualKey() != VK_OEM_5:
+        return False
+    from PySide6.QtCore import Qt
+
+    mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    return mods in (ctrl, ctrl | Qt.KeyboardModifier.ShiftModifier)
 
 
 SCAN_SLASH = 0x35        # the physical / ? key (US position), whatever the layout

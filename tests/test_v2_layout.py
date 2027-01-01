@@ -9,9 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QEvent, QSettings, Qt
-from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QRect, QSettings, Qt
+from PySide6.QtGui import QKeyEvent, QWindowStateChangeEvent
+from PySide6.QtWidgets import QApplication, QLineEdit, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -67,13 +67,15 @@ class LayoutTests(unittest.TestCase):
         view._ui_ready = view._clip_hide_ui = True
         view._active_v2_tooltip = view._jkl = view._jkl_tap = None
         view._jkl_keys = {}
+        view._is_export_key = main_window.MainWindow._is_export_key
         view.video = QWidget(view)
         view.toggle_hide_ui = Mock()
         field = QLineEdit(view)
         ctrl = Qt.KeyboardModifier.ControlModifier
-        shifted = ctrl | Qt.KeyboardModifier.ShiftModifier
+        shift = Qt.KeyboardModifier.ShiftModifier
         for target in (view.video, field):
-            for char, mods in (("\\", ctrl), ("|", shifted), ("/", shifted)):
+            for char, mods in (("\\", ctrl), ("\\", ctrl | shift), ("|", ctrl | shift), ("/", ctrl | shift),
+                               ("\\", ctrl | Qt.KeyboardModifier.KeypadModifier)):
                 view.toggle_hide_ui.reset_mock()
                 for kind, repeat in ((QEvent.Type.ShortcutOverride, False),
                                      (QEvent.Type.KeyPress, False),
@@ -83,7 +85,61 @@ class LayoutTests(unittest.TestCase):
                     event.ignore()
                     self.assertTrue(main_window.MainWindow.eventFilter(view, target, event))
                     self.assertTrue(event.isAccepted())
-                self.assertEqual(view.toggle_hide_ui.call_count, int(mods == ctrl))
+                self.assertEqual(view.toggle_hide_ui.call_count, int(not mods & shift))
+            alt = ctrl | Qt.KeyboardModifier.AltModifier
+            for char, mods in (("\\", alt), ("\\", alt | shift), ("|", alt | shift), ("/", alt | shift)):
+                prefix = "Ctrl+Alt+Shift+" if mods & shift else "Ctrl+Alt+"
+                view.toggle_hide_ui.reset_mock()
+                for kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+                    with self.subTest(char=char, mods=mods, kind=kind, target=target):
+                        event = QKeyEvent(kind, ord(char), mods, 0x2B, win_frame.VK_OEM_5, 0, char)
+                        combo = portable_combo(event)
+                        self.assertEqual(combo, prefix + char)
+                        self.assertFalse(self.config.owner_of(combo))
+                        event.ignore()
+                        self.assertFalse(main_window.MainWindow.eventFilter(view, target, event))
+                        self.assertFalse(event.isAccepted())
+                        view.toggle_hide_ui.assert_not_called()
+
+    @patch.object(main_window, "sys", SimpleNamespace(platform="win32"))
+    @patch.object(win_frame, "caption_button_width", return_value=138)
+    def test_hidden_caption_state_and_vertical_moves(self, _width):
+        class Window(main_window.MainWindow):
+            def __init__(self):
+                QMainWindow.__init__(self)  # No media backend.
+
+        view = Window()
+        view._central = QWidget(view)
+        view.panels = QWidget(view._central)
+        view._window_title = title = main_window._WindowTitle(view, QPushButton(), QPushButton())
+        view._ui_ready = view._overlay = True
+        view._mac_poll_suspended = view._clip_hide_ui = False
+        view._mac_fullscreen_observer = None
+        view._apply_pin = view._place_v2_tools = lambda: None
+        view.toast = Mock()
+        view.toast.isVisible.return_value = False
+        view.isMaximized = lambda: not view._fullscreen
+        view.isFullScreen = lambda: view._fullscreen
+        title.setGeometry(0, 33, 960, 33)
+        title.hide()
+        button = title._caption_buttons[win_frame.HTMAXBUTTON]
+        for native, move in ((False, False), (True, False), (True, True)):
+            with self.subTest(windows_caption=native, move=move):
+                view._windows_caption = native
+                view._fullscreen = False
+                title._place_controls()
+                for full, label, tip in ((True, "Exit Fullscreen", "Exit Fullscreen"),
+                                         (False, "Restore", "")):
+                    view._fullscreen = full
+                    if move:
+                        y = 0 if full else 33
+                        view._overlay_area = lambda: QRect(0, y, 960, 540)
+                        view._place_overlay()
+                        self.assertEqual(title.y(), y)
+                    else:
+                        view.changeEvent(QWindowStateChangeEvent(Qt.WindowState.WindowNoState))
+                    self.assertTrue(title.isHidden())
+                    self.assertEqual((button.accessibleName(), button.toolTip()), (label, tip))
 
     def test_popovers_without_parent_layout_flag(self):
         parent = QWidget()
@@ -128,6 +184,19 @@ class LayoutTests(unittest.TestCase):
             view._ui_mode, view._fullscreen = mode, full
             main_window.MainWindow._apply_layout(view, skip_fit=True)
 
+        layout("hidden", False)
+        for full, fading, visible in ((True, top, bottom), (False, bottom, top)):
+            visible.set_shown(True, animate=False)
+            fading.set_shown(True, animate=False)
+            fading.set_shown(False, animate=True)
+            layout("hidden", not full)
+            self.assertTrue(fading.fading)
+            layout("hidden", full)
+            self.assertFalse(fading.fading)
+            self.assertTrue(fading.widget.isHidden())
+            self.assertIsNone(fading.widget.graphicsEffect())
+            self.assertTrue(visible.shown)
+        layout("normal", False)
         for mode, full in (("normal", True), ("hidden", False)):
             layout(mode, full)
             self.assertEqual(root.count(), 1)

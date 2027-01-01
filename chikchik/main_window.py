@@ -1788,8 +1788,7 @@ class MainWindow(QMainWindow):
             event.accept()
             return True
         if in_window and kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) \
-                and event.modifiers() & Qt.KeyboardModifier.ControlModifier \
-                and win_frame.is_backslash_key(event):
+                and win_frame.is_hide_ui_shortcut(event):
             # The physical Shift variant stays reserved. Consume both events even
             # when the layout reports a pipe (EN) or a slash (RU).
             if (kind == QEvent.Type.KeyPress and not event.isAutoRepeat()
@@ -4529,7 +4528,7 @@ class MainWindow(QMainWindow):
             self.poll.start()
         if self._mac_fullscreen_observer and self._mac_fullscreen_observer.active:
             return
-        if self._windows_caption and self._window_title.isVisible():
+        if self._window_title._caption_buttons:
             self._window_title._place_controls()
         self._apply_pin()          # T45: fullscreen in/out must not drop it
         if sys.platform == "darwin" and self.isFullScreen() and not self._fullscreen:
@@ -4604,6 +4603,7 @@ class MainWindow(QMainWindow):
         """Dock the bars in Normal and reveal them on hover in Hide UI and fullscreen."""
         mode = self._ui_mode
         overlay = self._fullscreen or mode == "hidden"
+        frame_hidden = mode == "hidden" and not self._fullscreen
         if USE_IOSURFACE and self._mac_fullscreen_observer and not self._fullscreen:
             self._mac_fullscreen_observer.set_windowed_chrome_hidden(mode == "hidden")
         if self._expanded_caption:
@@ -4634,10 +4634,15 @@ class MainWindow(QMainWindow):
                 self._window_title._place_controls()
             if not overlay:
                 self._show_cursor()
+        elif overlay and self._frame_hidden != frame_hidden:
+            # Hide UI ↔ fullscreen moves the same bars. Finish only pending fade-outs.
+            for reveal in (self._title_reveal, self._panels_reveal):
+                if reveal.fading:
+                    reveal.set_shown(False, animate=False)
         if not self._fullscreen:
             self._sync_v2_minimum_size()
 
-        self._frame_hidden = mode == "hidden" and not self._fullscreen
+        self._frame_hidden = frame_hidden
         if self._windows_caption:
             needs_resize_input = not self._fullscreen
             app = QApplication.instance()
@@ -4684,9 +4689,10 @@ class MainWindow(QMainWindow):
         if self._windows_caption or self._overlay:
             title = self._window_title
             geometry = QRect(area.topLeft(), QSize(area.width(), title.height()))
+            resized = title.size() != geometry.size()
             if title.geometry() != geometry:
                 title.setGeometry(geometry)
-            elif not self._windows_caption:
+            if not resized:  # A vertical move does not trigger resizeEvent.
                 title._place_controls()
             title.raise_()
         if self.toast.isVisible():

@@ -185,7 +185,7 @@ def mac_physical_key(event: QKeyEvent) -> int | None:
 def portable_combo(event: QKeyEvent) -> str:
     """Key event → portable text ("Ctrl+Shift+T"), non-Latin letters as Latin."""
     key = int(event.key())
-    if win_frame.is_backslash_key(event) and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+    if win_frame.is_hide_ui_shortcut(event):
         # Match the physical key consumed by MainWindow, including Shift on EN and RU.
         key = Qt.Key.Key_Backslash
     elif sys.platform == "win32" and 0x7F < key < 0x01000000:     # printable, not ASCII
