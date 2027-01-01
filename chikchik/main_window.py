@@ -19,8 +19,6 @@ from PySide6.QtGui import (
     QColor,
     QCursor,
     QDesktopServices,
-    QFont,
-    QFontDatabase,
     QFontMetrics,
     QImage,
     QIntValidator,
@@ -43,7 +41,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QSpacerItem,
     QStyle,
     QStyleOptionButton,
@@ -104,7 +101,7 @@ from .backend import (
     unique_path,
     validate_video,
 )
-from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_ALIASES, MENU_SHORTCUTS, SCALE_HOTKEYS, SCALE_PRESETS, Config,
+from .config import (ESC_KEY, FORMAT_HOTKEYS, MENU_SHORTCUTS, SCALE_HOTKEYS, SCALE_PRESETS, Config,
                     display_key)
 from .updates import UpdateChecker
 from .video_backend import MAC_DIRECT_HEVC, MAC_DIRECT_PRORES, USE_D3D11, USE_IOSURFACE
@@ -236,14 +233,7 @@ class MenuRow(QWidget):
             show_folder.clicked.connect(folder_callback)
             self._recent_trailing.addWidget(show_folder)
             return
-        if sub:                                  # 8 px after the name, not the 24 px column gap
-            left = QHBoxLayout()
-            left.setSpacing(8)
-            left.addWidget(label)
-            left.addWidget(dim_label(sub))
-            layout.addLayout(left)
-        else:
-            layout.addWidget(label)
+        layout.addWidget(label)
         layout.addStretch(1)
         if submenu:
             right = QHBoxLayout()
@@ -274,21 +264,13 @@ class MenuRow(QWidget):
             return
         right = QHBoxLayout()
         right.setSpacing(8)              # hint and ✓ sit closer than text and hint
-        if remove_callback is not None:
-            self._recent_shortcut = dim_label(hint)
-            # Showing an unparented label creates a native window and dismisses the menu.
-            if not hint:
-                self._recent_shortcut.hide()
-            right.addWidget(self._recent_shortcut)
-        elif hint and (check_column or not checked):
+        if hint and (check_column or not checked):
             right.addWidget(dim_label(hint))
         if (checked or check_column) and not left_check:
             check = QLabel("✓" if checked else "")
             if check_column:
                 check.setFixedWidth(10)
             right.addWidget(check)
-        if remove_callback is not None:
-            right.addWidget(self._remove_button(text, remove_callback))
         layout.addLayout(right)
 
     @staticmethod
@@ -302,8 +284,6 @@ class MenuRow(QWidget):
 
     def set_recent_shortcut(self, text: str) -> None:
         self._recent_shortcut.setText(text)
-        if not hasattr(self, "_recent_trailing"):
-            self._recent_shortcut.setVisible(bool(text))
 
     def set_hot(self, hot: bool) -> None:
         if hasattr(self, "_recent_remove"):
@@ -489,92 +469,6 @@ class _Reveal:
     @property
     def fading(self) -> bool:
         return self._fade is not None
-
-
-def _caption_button(name, glyph, fallback, action, glyph_font):
-    button = QPushButton(glyph if glyph_font else fallback)
-    button.setObjectName(name)
-    button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    if glyph_font:
-        font = QFont(glyph_font)
-        font.setPixelSize(10)
-        button.setFont(font)
-    button.clicked.connect(action)
-    return button
-
-
-def _caption_font() -> str:
-    families = QFontDatabase.families()
-    return next((family for family in ("Segoe Fluent Icons", "Segoe MDL2 Assets")
-                 if family in families), "")
-
-
-class _TitleStrip(QWidget):
-    """Title bar shown on hover in fullscreen and in windowed Hide UI."""
-
-    HEIGHT = 32
-    BUTTON_W = 46
-
-    def __init__(self, window: MainWindow, parent: QWidget):
-        super().__init__(parent)
-        self.window_ = window
-        self.setObjectName("TitleStrip")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(82 if sys.platform == "darwin" else 12, 0, 0, 0)
-        layout.setSpacing(8)
-        icon = QLabel()
-        icon.setPixmap(theme.app_icon().pixmap(16, 16))
-        layout.addWidget(icon)
-        self.title = dim_label(window.windowTitle())
-        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.addWidget(self.title, 1)
-        window.windowTitleChanged.connect(self.title.setText)
-        self._glyph_font = _caption_font()
-        self.buttons = []
-        for name, glyph, fallback, slot in (
-                ("TitleButton", "\uE921", "—", window.showMinimized),
-                ("TitleButton", "\uE922", "□", self._toggle_maximized),
-                ("TitleClose", "\uE8BB", "✕", window.close)):
-            b = _caption_button(name, glyph, fallback, slot, self._glyph_font)
-            b.setFixedSize(self.BUTTON_W, self.HEIGHT)
-            layout.addWidget(b)
-            self.buttons.append(b)
-            if sys.platform == "darwin":
-                b.hide()
-        self.hide()
-
-    def _toggle_maximized(self) -> None:
-        w = self.window_
-        if w.isFullScreen():
-            w.toggle_fullscreen()
-        elif w.isMaximized():
-            w.showNormal()
-        else:
-            w.showMaximized()
-
-    def sync(self) -> None:
-        """Use the restore glyph when the middle button leaves fullscreen."""
-        fullscreen = self.window_.isFullScreen()
-        restore = fullscreen or self.window_.isMaximized()
-        self.buttons[1].setToolTip("Exit Fullscreen" if fullscreen else "")
-        if self._glyph_font:
-            self.buttons[1].setText("\uE923" if restore else "\uE922")
-        else:
-            self.buttons[1].setText("❐" if restore else "□")
-
-    def over_button(self, local: QPoint) -> bool:
-        return any(not b.isHidden() and b.geometry().contains(local) for b in self.buttons)
-
-    # Elsewhere than Windows the strip isn't a native caption — move/maximize by hand.
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and not self.window_.isFullScreen() \
-                and self.window_.windowHandle():
-            self.window_.windowHandle().startSystemMove()
-
-    def mouseDoubleClickEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._toggle_maximized()
 
 
 def _dropdown_chevron(control: QPushButton) -> None:
@@ -832,9 +726,9 @@ class _WindowTitle(QWidget):
         self.trigger.clicked.connect(window._show_window_recents)
         self._label = ""
         self._caption_buttons = {}
-        if window._windows_caption:
-            # Qt paints the glyphs over the client backing store. The HWND
-            # still handles their non-client hit tests and system actions.
+        if sys.platform != "darwin":
+            # On Windows these also provide native caption hit targets. Plain Qt
+            # uses the same controls only when the toolbar floats over the video.
             for hit, name, label, action in (
                     (win_frame.HTMINBUTTON, "TitleButton", "Minimize", window.showMinimized),
                     (win_frame.HTMAXBUTTON, "TitleButton", "Maximize", self._toggle_maximized),
@@ -852,12 +746,18 @@ class _WindowTitle(QWidget):
 
     def caption_hit_at(self, pos: QPoint) -> int:
         return next((hit for hit, button in self._caption_buttons.items()
-                     if button.geometry().contains(pos)), 0)
+                     if not button.isHidden() and button.geometry().contains(pos)), 0)
 
     def _place_caption_buttons(self) -> int:
         window = self.window()
+        if not window._windows_caption:
+            for button in self._caption_buttons.values():
+                button.setVisible(window._overlay)
+            if not window._overlay:
+                return 0
         right = self.width()
-        left = max(0, right - win_frame.caption_button_width(window))
+        width = win_frame.caption_button_width(window) if window._windows_caption else 3 * 46
+        left = max(0, right - width)
         for i, control in enumerate(self._caption_buttons.values()):
             start = left + round(i * (right - left) / 3)
             end = left + round((i + 1) * (right - left) / 3)
@@ -1179,14 +1079,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         startup_log.mark("MainWindow: QMainWindow base")
         self.config = Config(self)
-        self._v2_layout = os.environ.get("QTC_V2_LAYOUT") != "0"
-        self._clip_hide_ui = self._v2_layout and win_frame.ENABLED
+        self._clip_hide_ui = win_frame.ENABLED
         self._canvas_region = None
         self._native_size_move = False
         self._mac_resize_constraints = None
         self._native_resizing = False
-        self._windows_caption = self._v2_layout and win_frame.ENABLED
-        self._expanded_caption = (self._v2_layout and sys.platform == "darwin"
+        self._windows_caption = win_frame.ENABLED
+        self._expanded_caption = (sys.platform == "darwin"
                                   and hasattr(Qt.WindowType, "ExpandedClientAreaHint"))
         if self._expanded_caption:
             self.setWindowFlags(self.windowFlags() | Qt.WindowType.ExpandedClientAreaHint
@@ -1233,8 +1132,6 @@ class MainWindow(QMainWindow):
         self._set_media_title()
         self.setWindowIcon(theme.app_icon())
         self.setAcceptDrops(True)
-        if not self._v2_layout:
-            self.setMinimumHeight(self.MIN_HEIGHT["normal"])
         # T22 fullscreen: panels float over the video and show on hover
         self._mpv_list: Path | None = None   # T36: mf:// frame list of the open sequence
         self._preload_list: tuple | None = None   # T96: (sequence, frame list) preloaded
@@ -1252,9 +1149,7 @@ class MainWindow(QMainWindow):
         self._window_geometry = None        # saveGeometry() from before fullscreen
         self._was_maximized = False
         self._overlay = False
-        self._ui_mode = self.config.ui_mode()      # T27: normal | minimal | hidden
-        if self._v2_layout and self._ui_mode == "minimal":
-            self._ui_mode = "normal"
+        self._ui_mode = self.config.ui_mode()
         self._frame_hidden = False
         self._resize_input = None
         self._press_origin = ""             # "video" | "panel" | "title" while held
@@ -1397,25 +1292,21 @@ class MainWindow(QMainWindow):
         central = _Central()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        if self._v2_layout:
-            root.setContentsMargins(0, 0, 0, 0)
-        else:
-            root.setContentsMargins(theme.GAP, 0, theme.GAP, theme.GAP2)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         self.video = VideoView(central)
-        if self._v2_layout:
-            self.video.edge_crop = True
-            self.video.empty_text = ""
-            self.video.empty_background = theme.V2_EMPTY
-            self._empty_open_button = QPushButton(self.video)
-            self._empty_open_button.setObjectName("EmptyOpen")
-            self._empty_open_button.setIcon(self.windowIcon())
-            self._empty_open_button.setFixedSize(40, 40)
-            self._empty_open_button.setIconSize(QSize(24, 24))
-            self._empty_open_button.setAccessibleName("Open Video")
-            self._empty_open_button.setToolTip("Open Video")
-            self._empty_open_button.clicked.connect(self.open_dialog)
+        self.video.edge_crop = True
+        self.video.empty_text = ""
+        self.video.empty_background = theme.V2_EMPTY
+        self._empty_open_button = QPushButton(self.video)
+        self._empty_open_button.setObjectName("EmptyOpen")
+        self._empty_open_button.setIcon(self.windowIcon())
+        self._empty_open_button.setFixedSize(40, 40)
+        self._empty_open_button.setIconSize(QSize(24, 24))
+        self._empty_open_button.setAccessibleName("Open Video")
+        self._empty_open_button.setToolTip("Open Video")
+        self._empty_open_button.clicked.connect(self.open_dialog)
         self._muted = self.config.flag("muted")  # remembered (user, T67 build 2)
         self._muted_told = False                 # "Muted" toast shown for this file
         if self._muted:
@@ -1450,42 +1341,50 @@ class MainWindow(QMainWindow):
         self.video.crop_drawn.connect(self._crop_drawn)
         self.video.crop_changing.connect(self._crop_changing)
         self.video.crop_edit_finished.connect(self._finish_crop_preview)
-        if sys.platform == "darwin" and self._v2_layout:
+        if sys.platform == "darwin":
             self.video.crop_drag_updated.connect(self._sync_crop_panel_opacity)
         self.video.inactive_crop_edge_clicked.connect(self._activate_crop)
         self.video.scrub_started.connect(self._video_scrub_begin)
         self.video.scrub_moved.connect(self._video_scrub_move)
         self.video.scrub_finished.connect(self._video_scrub_end)
         self.video.menu_requested.connect(self.show_menu)
-        if self._v2_layout:
-            self.video.fullscreen_on_double_click = True
-            self.video.fullscreen_requested.connect(self.toggle_fullscreen)
+        self.video.fullscreen_on_double_click = True
+        self.video.fullscreen_requested.connect(self.toggle_fullscreen)
         self.video.zoomed.connect(self._zoom_toast)                      # T101
         root.addWidget(self.video, 1)
-        self._video_gap = QSpacerItem(0, 0 if self._v2_layout else theme.GAP)
-        root.addItem(self._video_gap)
+        if self._clip_hide_ui:
+            self._transport_slot = QSpacerItem(0, 0)
+            root.addItem(self._transport_slot)
         self._root = root
         self._central = central
 
-        # T22: both rows live in one widget — under the video in the window, floating
-        # over it (shown on hover) in fullscreen.
+        # The transport floats over the video in fullscreen and Hide UI.
         self.panels = QWidget(central)
         self.panels.setObjectName("Panels")
         self.panels.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         panels_layout = QVBoxLayout(self.panels)
         panels_layout.setContentsMargins(0, 0, 0, 0)
-        panels_layout.setSpacing(theme.GAP2)
         self._panels_layout = panels_layout
 
         self.transport_bar = QWidget()
         transport = QHBoxLayout(self.transport_bar)
-        transport.setContentsMargins(0, 0, 0, 0)
-        transport.setSpacing(theme.HGAP)
+        bottom_inset = 1 if sys.platform == "darwin" else 0
+        transport.setContentsMargins(theme.HGAP, 1, theme.HGAP, bottom_inset)
+        transport.setSpacing(0)
+        # The ruler keeps its full height between the divider and the macOS window outline.
+        self.transport_bar.setFixedHeight(37 + bottom_inset)
+        self.transport_bar.setObjectName("WindowTransport")
+        self.transport_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.play_button = PlayButton()
+        self.play_button.large_icon = True
+        self.play_button.setObjectName("WindowPlay")
+        self.play_button.setFixedWidth(30)
         startup_log.mark("UI: transport · PlayButton")
         self.play_button.clicked.connect(lambda: (self.toggle_play(), self._sync_play()))
         self.timeline = Timeline()
-        self.timeline.edge_trim = self._v2_layout
+        self.timeline.edge_trim = True
+        self.timeline.setFixedHeight(36)
+        self.timeline.hover_ruler = True
         self.timeline.seek_requested.connect(self._timeline_seek)
         self.timeline.edge_preview.connect(self._edge_preview)
         self.timeline.inactive_edge_dragged.connect(self._inactive_trim_drag)
@@ -1494,77 +1393,53 @@ class MainWindow(QMainWindow):
         self.timeline.out_dragged.connect(lambda t: self.set_out(t, step=False))
         self.timeline.range_moved.connect(self._range_moved)
         startup_log.mark("UI: transport · Timeline")
-        clock = None
-        if self._v2_layout:
-            clock = QLabel()
-            clock.setPixmap(theme.v2_icon("clock").pixmap(QSize(12, 12), self.devicePixelRatioF()))
-        self.time_field = Field("⌛", 111, icon=clock)   # T109 / T113: as wide as In
+        clock = QLabel()
+        clock.setPixmap(theme.v2_icon("clock").pixmap(QSize(12, 12), self.devicePixelRatioF()))
+        self.time_field = Field("⌛", 111, icon=clock)
         startup_log.mark("UI: transport · ⌛ Field")
-        if clock is None and os.environ.get("QTC_SYMBOL_FONT", "") != "0":
-            # E2 build 2 (C): name the emoji font instead of letting Qt search for a
-            # fallback that has ⌛ (same color glyph on Windows). The search cost
-            # ~130–160 ms of startup on the user's PC; QTC_SYMBOL_FONT=0 → old way.
-            self.time_field.prefix.setStyleSheet(f'font-family: "{theme.EMOJI_FAMILY}";')
-        if clock is None and startup_log.ENABLED:  # glyph fallback cost shows here, not at first paint
-            self.time_field.prefix.ensurePolished()     # the stylesheet font, as painted
-            QFontMetrics(self.time_field.prefix.font()).horizontalAdvance("⌛")
-            startup_log.mark("UI: transport · ⌛ glyph measured")
-        # T102 (b): ⌛ 2 px left, the value 6 px left — the glyph has its own side
-        # bearings; this lines both up with In below. T113: ⌛ 1 px more left, value stays
-        self.time_field.layout().setContentsMargins(5, 0, 8, 0)
-        self.time_field.layout().setSpacing(3)
         self.time_field.setToolTip("Current time")
         self.time_field.relative_primary_drag = True
-        if self._v2_layout:
-            self.time_field.layout().setContentsMargins(8, 0, 8, 0)
-            self.time_field.layout().setSpacing(6)
-            self.time_field.edit.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self.time_field.edit.textChanged.connect(self._reset_time_caret)
-            self.time_field.setProperty("windowTime", True)
-            self.time_field.setProperty("focusOutline", True)
-            self.time_field.scrub_prefix_only = True
-            self.time_field.unsetCursor()
-            self._fit_current_time()
+        self.time_field.layout().setContentsMargins(8, 0, 8, 0)
+        self.time_field.layout().setSpacing(6)
+        self.time_field.edit.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.time_field.edit.textChanged.connect(self._reset_time_caret)
+        self.time_field.setProperty("windowTime", True)
+        self.time_field.setProperty("focusOutline", True)
+        self.time_field.scrub_prefix_only = True
+        self.time_field.unsetCursor()
+        self._fit_current_time()
         self.time_field.setText("00:00:00:00")   # T102 (a)
         self.time_field.committed.connect(self._time_field_committed)
         self.time_field.nudged.connect(self._nudge_position)
         self.time_field.scrub_started.connect(self.video.pause)
-        if win_frame.ENABLED or (self._v2_layout and sys.platform == "darwin"):
+        if win_frame.ENABLED or sys.platform == "darwin":
             self.time_field.clickable_prefix = True
             self.time_field.prefix_clicked.connect(self.toggle_frames_mode)
         else:
             self.time_field.ctrl_click = True
             self.time_field.ctrl_clicked.connect(self.toggle_frames_mode)
-        # T109: ⌛ left, next to ▶ (above In: one column "where I am / what is selected",
-        # like AE / Resolve); ∞ at the right end of the timeline — more an indicator
-        transport.addWidget(self.play_button)
-        transport.addWidget(self.time_field)
-        self.loop_button = button("∞", checkable=True)              # T21; tooltip: T48
-        self.loop_button.setFixedWidth(32)
-        if startup_log.ENABLED:
-            self.loop_button.ensurePolished()
-            QFontMetrics(self.loop_button.font()).horizontalAdvance("∞")
-            startup_log.mark("UI: transport · ∞ button + glyph measured")
+        self.loop_button = button(checkable=True)
+        self.loop_button.setObjectName("WindowLoop")
+        self.loop_button.setFixedWidth(30)
+        self.loop_button.setAccessibleName("Loop")
+        self.loop_button.setIcon(theme.v2_icon("loop", checkable=True))
         self.loop_button.setChecked(self.config.flag("loop"))           # T53: remembered
         self.loop_button.toggled.connect(lambda on: (self.config.set_flag("loop", on),
                                                      self._update_loop()))
+        transport.addWidget(self.play_button)
+        transport.addWidget(self.time_field)
+        transport.addSpacing(theme.HGAP)
         transport.addWidget(self.timeline, 1)
+        transport.addSpacing(theme.HGAP)
         transport.addWidget(self.loop_button)
         panels_layout.addWidget(self.transport_bar)
         startup_log.mark("UI: transport row")
 
-        self.bottom_bar = QWidget()
-        bottom = QHBoxLayout(self.bottom_bar)
-        bottom.setContentsMargins(0, 0, 0, 0)
-        bottom.setSpacing(theme.HGAP)
         self.trim_button = button("Trim", checkable=True,
                                   tooltip="Export only the In–Out range (off: the whole file)")
         self.trim_button.toggled.connect(self._trim_toggled)
-        bottom.addWidget(self.trim_button)
-        self.in_field = Field("In", 111)     # T113: same 342 px for the three, split by label
-        # width so every value gets the same room (Out's label is the longest; Inter 12 px:
-        # In 10, Out 20, D 9 → values ~79 px each, timecode 00:00:00:00 = 71)
-        self.out_field = Field("Out", 121)
+        self.in_field = Field("In", 99)
+        self.out_field = Field("Out", 108)
         self.in_field.committed.connect(lambda text: self._time_committed(self.in_field, text, True))
         self.out_field.committed.connect(lambda text: self._time_committed(self.out_field, text, False))
         self.in_field.nudged.connect(lambda n, c: self._nudge_trim(True, n, c))
@@ -1572,43 +1447,37 @@ class MainWindow(QMainWindow):
         for field in (self.in_field, self.out_field):
             field.scrub_started.connect(self._begin_edge_preview)
             field.scrub_finished.connect(self._end_edge_preview)
-        self.d_field = Field("D", 110)                                         # T39
+        self.d_field = Field("D", 99)
         self.d_field.setToolTip("Duration — what will be exported")
         self.d_field.committed.connect(self._duration_committed)
         self.d_field.nudged.connect(self._nudge_duration)
         self.d_field.scrub_started.connect(self._begin_edge_preview)
         self.d_field.scrub_finished.connect(self._end_edge_preview)
         trim_fields = FieldGroup([self.in_field, self.out_field, self.d_field])
-        bottom.addWidget(trim_fields)
-        bottom.addSpacing(theme.GAP2 - theme.HGAP)   # T34b: 16 px between Trim and Crop
 
         self.crop_button = button("Crop", checkable=True,
-                                  tooltip="Drag on the video to draw a new frame")
+                                  tooltip="Crop the picture (or drag a highlighted edge)")
         self.crop_button.toggled.connect(self._crop_toggled)
-        bottom.addWidget(self.crop_button)
         self.crop_fields = {}
-        for key in ("X", "Y", "W", "H"):
-            field = Field(key, 66)
+        # The Cocoa line edit needs extra room for four digits and its caret.
+        crop_widths = (65, 65, 69, 65) if sys.platform == "darwin" else (62, 62, 66, 62)
+        for key, width in zip(("X", "Y", "W", "H"), crop_widths):
+            field = Field(key, width)
+            field.layout().setContentsMargins(6, 0, 4, 0)
             field.committed.connect(lambda text, k=key: self._crop_field_committed(k, text))
             field.nudged.connect(lambda n, c, k=key: self._nudge_crop(k, n, c))
             self.crop_fields[key] = field
         crop_fields = FieldGroup(list(self.crop_fields.values()))
-        bottom.addWidget(crop_fields)
-        bottom.addStretch(1)
-        bottom.addSpacing(theme.GAP2 - theme.HGAP)   # + the row spacing = Crop ↔ export never closer than 16 px
 
-        self.format_button = button(".mp4", tooltip="Output format")
+        self.format_button = button(tooltip="Output format")
         self.format_button.clicked.connect(self._format_clicked)
-        bottom.addWidget(self.format_button)
 
-        self.fps_field = FitField("fps", 86) if self._v2_layout else Field("fps", 86)
-        if self._v2_layout:
-            self.fps_field.scrub_prefix_only = True
-            self.fps_field.unsetCursor()
+        self.fps_field = FitField("fps", 86)
+        self.fps_field.scrub_prefix_only = True
+        self.fps_field.unsetCursor()
         self.fps_field.setToolTip("Output frame rate (can't exceed the source)")
         self.fps_field.committed.connect(self._fps_committed)
         self.fps_field.nudged.connect(self._nudge_fps)
-        bottom.addWidget(self.fps_field)
 
         # 12.24: Tab / Shift+Tab walk the fields in reading order; ⌛ first (T109)
         self._tab_fields = [self.time_field, self.in_field, self.out_field, self.d_field,
@@ -1619,20 +1488,15 @@ class MainWindow(QMainWindow):
         self.scale_button = button(format_scale(self.scale),
                                    tooltip="Output scale (applied after crop)")
         self.scale_button.clicked.connect(self._scale_clicked)
-        bottom.addWidget(self.scale_button)
 
-        self.export_button = ProgressButton("Export", compact=self._v2_layout)
+        self.export_button = ProgressButton("Export")
         self.export_button.clicked.connect(self._export_clicked)
-        bottom.addWidget(self.export_button)
-        panels_layout.addWidget(self.bottom_bar)
         if not self._clip_hide_ui:
             root.addWidget(self.panels)
-        if self._v2_layout:
-            self._build_windowed_v2(transport, trim_fields, crop_fields)
+        self._build_windowed_v2(transport, trim_fields, crop_fields)
         startup_log.mark("UI: bottom row")
 
-        for field in (self.time_field, self.in_field, self.out_field, self.d_field, self.fps_field,
-                      *self.crop_fields.values()):
+        for field in self._tab_fields:
             field.left.connect(lambda: self.video.setFocus())
 
         startup_log.mark("UI: central widget set")
@@ -1641,28 +1505,18 @@ class MainWindow(QMainWindow):
         self.toast.action_clicked.connect(self._show_in_folder)
         self._toast_path: Path | None = None
 
-        # T22/T27: bars shown on hover
-        self.title_strip = _TitleStrip(self, central)
-        if self._expanded_caption:
-            self.title_strip.title.setText(self.accessibleName())
         if USE_D3D11:
-            controls = [self.title_strip, self.panels]
-            if self._v2_layout:
-                controls += [self._window_title, self._empty_open_button]
-                for panel in self._v2_pills:
-                    self.video.watch_control(panel, pill=True)
-            for control in controls:
+            for panel in self._v2_pills:
+                self.video.watch_control(panel, pill=True)
+            for control in (self.panels, self._window_title, self._empty_open_button):
                 self.video.watch_control(control)
         self._panels_reveal = _Reveal(self, self.panels, "panel", "bottom", shown=True)
-        self._title_reveal = _Reveal(self, self.title_strip, "title", "top", shown=False)
-
-        # T15: ▶ as wide as Trim → equal gaps ▶→timeline and Trim→In/Out.
-        self.play_button.setFixedWidth(30 if self._v2_layout else self.trim_button.sizeHint().width())
+        self._title_reveal = _Reveal(self, self._window_title, "title", "top", shown=True)
 
         self._show_times()
         self._show_crop()
         self._show_fps()
-        startup_log.mark("UI: toast, title strip, values")
+        startup_log.mark("UI: toast, title, values")
 
     def _build_windowed_v2(self, transport: QHBoxLayout,
                            trim_fields: FieldGroup, crop_fields: FieldGroup) -> None:
@@ -1677,28 +1531,6 @@ class MainWindow(QMainWindow):
             self._root.insertWidget(0, self._window_title_slot)
         else:
             self._root.insertWidget(0, self._window_title)
-        self.bottom_bar.hide()
-        self._panels_layout.removeWidget(self.bottom_bar)
-        bottom_inset = 1 if sys.platform == "darwin" else 0
-        transport.setContentsMargins(theme.HGAP, 1, theme.HGAP, bottom_inset)
-        # The ruler keeps its full height between the top divider and the macOS window outline.
-        self.transport_bar.setFixedHeight(37 + bottom_inset)
-        self.transport_bar.setObjectName("WindowTransport")
-        self.transport_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        transport.removeWidget(self.loop_button)
-        transport.addWidget(self.loop_button)
-        transport.setSpacing(0)
-        transport.insertSpacing(3, theme.HGAP)
-        transport.insertSpacing(2, theme.HGAP)
-        self.play_button.large_icon = True
-        self.play_button.setObjectName("WindowPlay")
-        self.loop_button.setObjectName("WindowLoop")
-        self.loop_button.setFixedWidth(30)
-        self.loop_button.setText("")
-        self.loop_button.setAccessibleName("Loop")
-        self.loop_button.setIcon(theme.v2_icon("loop", checkable=True))
-        self.timeline.setFixedHeight(36)
-        self.timeline.hover_ruler = True
 
         self._export_settings = button(checkable=True, tooltip="Export Settings (E)")
         self._export_settings.setObjectName("ExportSettings")
@@ -1741,18 +1573,10 @@ class MainWindow(QMainWindow):
             export.addWidget(widget)
         self._export_panel.hide()
         self._show_v2_format()
-        self.crop_button.setToolTip("Crop the picture (or drag a highlighted edge)")
-        for field, width in zip((self.in_field, self.out_field, self.d_field), (99, 108, 99)):
+        for field in (self.in_field, self.out_field, self.d_field):
             field.layout().setContentsMargins(5, 0, 3, 0)
             field.layout().setSpacing(3)
-            field.setFixedWidth(width)
-        # The Cocoa line edit needs extra room for four digits and its caret.
-        crop_widths = (65, 65, 69, 65) if sys.platform == "darwin" else (62, 62, 66, 62)
-        for field, width in zip(self.crop_fields.values(), crop_widths):
-            field.layout().setContentsMargins(6, 0, 4, 0)
-            field.setFixedWidth(width)
-        for field in (self.time_field, self.fps_field, self.in_field, self.out_field,
-                      self.d_field, *self.crop_fields.values()):
+        for field in self._tab_fields:
             field.align_text()
         self._trim_tool = _FloatingTool(self._central, self.trim_button, trim_fields, (self.d_field,))
         self._crop_tool = _FloatingTool(self._central, self.crop_button, crop_fields,
@@ -1799,7 +1623,6 @@ class MainWindow(QMainWindow):
             "copy_frame": self.copy_frame,
             "open_recent": lambda: self.open_recent(),
             "fit": self.zoom_fit,
-            "minimize_ui": self.toggle_minimize_ui,
             "hide_ui": self.toggle_hide_ui,
             "actual_size": self.zoom_actual,
             "fit_window": self.fit_window_to_video,      # T43
@@ -1807,13 +1630,10 @@ class MainWindow(QMainWindow):
             "quit": self.close,
         }
         for key, (_title, shortcut) in MENU_SHORTCUTS.items():
-            if self._v2_layout and key == "minimize_ui":
-                continue
             action = QAction(self)
-            # Shift+\\ arrives as | on some layouts — accept both spellings
-            keys = [QKeySequence(shortcut)] + [QKeySequence(k) for k in MENU_ALIASES.get(key, ())]
-            action.setShortcuts(keys)
-            self._add_mac_hotkey(self._mac_menu_hotkeys, keys[0], handlers[key])
+            sequence = QKeySequence(shortcut)
+            action.setShortcut(sequence)
+            self._add_mac_hotkey(self._mac_menu_hotkeys, sequence, handlers[key])
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             action.triggered.connect(handlers[key])
             self.addAction(action)
@@ -1843,11 +1663,10 @@ class MainWindow(QMainWindow):
                 self._overlay_cursor_sync.start(0)
         if kind == QEvent.Type.Resize and obj is getattr(self, "_central", None):
             self._place_overlay()
-            if self._v2_layout and hasattr(self, "_window_title"):
+            if hasattr(self, "_window_title"):
                 self._window_title.schedule_native_caption_alignment()
         if kind == QEvent.Type.Resize and obj is self.video:
-            if self._v2_layout:
-                self._place_empty_open_button()
+            self._place_empty_open_button()
             if self._update_button is not None:
                 self._place_update_button()
             if getattr(self, "_ui_ready", False) and self.toast.isVisible():
@@ -1855,23 +1674,23 @@ class MainWindow(QMainWindow):
         if (self._clip_hide_ui and self._ui_ready and obj is self.video
                 and kind in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.DevicePixelRatioChange)):
             self._place_overlay()
-        if (self._v2_layout and self._ui_ready and kind in (QEvent.Type.Move, QEvent.Type.Resize)
+        if (self._ui_ready and kind in (QEvent.Type.Move, QEvent.Type.Resize)
                 and obj in (self.panels, self.transport_bar, self.timeline)):
             self._place_v2_tools()
-        if (self._v2_layout and self._ui_ready and kind == QEvent.Type.LayoutRequest
+        if (self._ui_ready and kind == QEvent.Type.LayoutRequest
                 and obj is self.transport_bar):
             self._sync_v2_minimum_size()
-        if (self._v2_layout and self._ui_ready and kind == QEvent.Type.LayoutRequest
+        if (self._ui_ready and kind == QEvent.Type.LayoutRequest
                 and obj is self._export_panel):
             self._sync_v2_minimum_size()
             if self._export_panel.isVisible():
                 self._place_v2_tools()
         in_window = isinstance(obj, QWidget) and obj.window() is self
-        if (win_frame.ENABLED or (self._v2_layout and sys.platform == "darwin")) and self._ui_ready and in_window and kind in (
+        if (win_frame.ENABLED or sys.platform == "darwin") and self._ui_ready and in_window and kind in (
                 QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove,
                 QEvent.Type.MouseButtonRelease, QEvent.Type.WindowDeactivate):
             self._recover_pointer_gestures(obj, event)
-        if self._v2_layout and self._ui_ready:
+        if self._ui_ready:
             if kind == QEvent.Type.ToolTip and isinstance(obj, QWidget) and obj.toolTip():
                 owner = obj.window()
                 tip = (self._v2_tooltip if in_window else
@@ -1971,13 +1790,11 @@ class MainWindow(QMainWindow):
         if in_window and kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) \
                 and event.modifiers() & Qt.KeyboardModifier.ControlModifier \
                 and win_frame.is_backslash_key(event):
-            # T27: by the physical key; ShortcutOverride is accepted so no other
-            # shortcut (e.g. Ctrl+Shift+/ on a Russian layout) sees it
-            if kind == QEvent.Type.KeyPress and not event.isAutoRepeat():
-                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    self.toggle_minimize_ui()
-                else:
-                    self.toggle_hide_ui()
+            # The physical Shift variant stays reserved. Consume both events even
+            # when the layout reports a pipe (EN) or a slash (RU).
+            if (kind == QEvent.Type.KeyPress and not event.isAutoRepeat()
+                    and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                self.toggle_hide_ui()
             event.accept()
             return True
         if in_window and kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) \
@@ -2003,9 +1820,7 @@ class MainWindow(QMainWindow):
         if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick) and isinstance(obj, QWidget) \
                 and obj.window() is self and not self._press_origin:
             on_panels = self._in_bottom_panel(obj)
-            on_title = obj is self.title_strip or self.title_strip.isAncestorOf(obj)
-            if self._v2_layout:
-                on_title |= obj is self._window_title or self._window_title.isAncestorOf(obj)
+            on_title = obj is self._window_title or self._window_title.isAncestorOf(obj)
             self._press_origin = "panel" if on_panels else "title" if on_title else "video"
         elif kind == QEvent.Type.MouseButtonRelease and not event.buttons():
             self._press_origin = ""
@@ -2015,7 +1830,7 @@ class MainWindow(QMainWindow):
                 field = focused.parentWidget()
                 if obj is not field and not (field is not None and field.isAncestorOf(obj)):
                     focused.clearFocus()        # editingFinished → applied; focus → video
-            if self._v2_layout and in_window and self._ui_ready and self._v2_open_tool is not None:
+            if in_window and self._ui_ready and self._v2_open_tool is not None:
                 tool = self._v2_open_tool
                 if (obj not in (tool, tool.compact)
                         and not (tool.isAncestorOf(obj) or tool.compact.isAncestorOf(obj))):
@@ -2087,8 +1902,7 @@ class MainWindow(QMainWindow):
         hotkeys = self.config.hotkeys()
         export_settings_key = QKeySequence("E")
         self._mac_menu_hotkeys.pop((int(Qt.Key.Key_E), Qt.KeyboardModifier.NoModifier), None)
-        if self._v2_layout and not any(QKeySequence(key) == export_settings_key
-                                       for key in hotkeys.values()):
+        if not any(QKeySequence(key) == export_settings_key for key in hotkeys.values()):
             shortcut = QShortcut(export_settings_key, self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.setAutoRepeat(False)
@@ -2164,7 +1978,7 @@ class MainWindow(QMainWindow):
         if sys.platform == "darwin" and relative_drag.cancel():
             self._press_origin = ""
             return
-        if self._v2_layout and self._v2_open_tool is not None:
+        if self._v2_open_tool is not None:
             self._toggle_v2_tool(self._v2_open_tool)
         elif self._fullscreen:
             self.toggle_fullscreen()
@@ -2435,12 +2249,11 @@ class MainWindow(QMainWindow):
         self.toast.show_message(f"Volume {volume}%", action=False, ms=1200)
 
     # ============================================================== menu
-    def _new_menu(self, *, trigger=None, v2_dropdown=False, parent=None) -> QMenu:
+    def _new_menu(self, *, trigger=None, parent=None) -> QMenu:
         menu = _DropDownMenu(self, trigger) if trigger is not None else QMenu(self)
         if parent is not None:
             parent.destroyed.connect(menu.deleteLater)
-        if v2_dropdown:
-            menu.setObjectName("V2DropDown")
+        menu.setObjectName("V2DropDown")
         menu.setWindowFlags(menu.windowFlags() | Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.NoDropShadowWindowHint)
         menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -2452,10 +2265,7 @@ class MainWindow(QMainWindow):
         header = QWidgetAction(menu)
         label = dim_label(text)
         label.setParent(menu)
-        if menu.property("compactMenu"):
-            label.setContentsMargins(11, 4, 11, 2)
-        else:
-            label.setContentsMargins(14, 4, 16, 2)
+        label.setContentsMargins(11, 4, 11, 2)
         header.setDefaultWidget(label)
         menu.addAction(header)
 
@@ -2468,8 +2278,8 @@ class MainWindow(QMainWindow):
         menu.addAction(action)
 
     def show_menu(self, pos) -> None:
-        menu = self._new_menu(v2_dropdown=self._v2_layout)
-        menu.setProperty("compactMenu", self._v2_layout)
+        menu = self._new_menu()
+        menu.setProperty("compactMenu", True)
         loaded = self.info is not None and self.worker is None
 
         def row(key: str, enabled: bool = True, title: str = ""):
@@ -2494,26 +2304,20 @@ class MainWindow(QMainWindow):
         row("settings")
         menu.addSeparator()
         row("open", self.worker is None)
-        if not self._v2_layout:
-            submenu_row("Open Recent", "", self._recent_menu(menu),           # T40
-                        enabled=self.worker is None and bool(self._recent()))
         row("copy_frame", self.info is not None)
         row("export", loaded)                                               # T42
         row("export_to", loaded)
         menu.addSeparator()                                                 # T29
         self._menu_header(menu, "View")
-        row("fit", self.info is not None, title="Fit Video" if self._v2_layout else "")
+        row("fit", self.info is not None, title="Fit Video")
         row("actual_size", self.info is not None)
-        row("fit_window", self.info is not None and not self._fullscreen,
-            title="Fit Window" if self._v2_layout else "")   # T43
+        row("fit_window", self.info is not None and not self._fullscreen, title="Fit Window")
         # Toggles name what a click will do (Fullscreen ↔ Exit Fullscreen) — no checkmarks
         self._menu_choice(menu, "Exit Fullscreen" if self._fullscreen else "Fullscreen", False,
                           self.toggle_fullscreen,
                           hint=self._key_text("fullscreen"),
                           check_column=False)
         # T27: names say what a click does
-        if not self._v2_layout:
-            row("minimize_ui", title="Restore UI" if self._ui_mode == "minimal" else "Minimize UI")
         row("hide_ui", title="Show UI" if self._ui_mode == "hidden" else "Hide UI")
         row("pin", title="Unpin" if self._pinned() else "Pin on Top")      # T45
         if self.info is not None and (self.info.audio or self.info.subtitles):
@@ -2523,8 +2327,8 @@ class MainWindow(QMainWindow):
             idle = self.worker is None
             menu.addSeparator()
             if self.info.audio:
-                audio = self._new_menu(v2_dropdown=self._v2_layout, parent=menu)
-                audio.setProperty("compactMenu", self._v2_layout)
+                audio = self._new_menu(parent=menu)
+                audio.setProperty("compactMenu", True)
                 tracks: list[AudioTrack | None] = [*self.info.audio, None]
                 for track in tracks:
                     self._menu_choice(audio, track.label() if track else "None",
@@ -2535,8 +2339,8 @@ class MainWindow(QMainWindow):
                 self._menu_choice(menu, "Unmute" if self._muted else "Mute", False,
                                   self.toggle_mute, hint=self._key_text("mute"))
             if self.info.subtitles:
-                subs_menu = self._new_menu(v2_dropdown=self._v2_layout, parent=menu)
-                subs_menu.setProperty("compactMenu", self._v2_layout)
+                subs_menu = self._new_menu(parent=menu)
+                subs_menu.setProperty("compactMenu", True)
                 subs: list[SubtitleTrack | None] = [None, *self.info.subtitles]
                 for sub in subs:
                     self._menu_choice(subs_menu, sub.label() if sub else "None",
@@ -2545,10 +2349,7 @@ class MainWindow(QMainWindow):
                 submenu_row("Subtitles", _short_track(self.subtitle), subs_menu)
         menu.addSeparator()
         row("quit")
-        if self._v2_layout:
-            menu.setFixedWidth(200)
-        else:
-            menu.setMinimumWidth(200)
+        menu.setFixedWidth(200)
         menu.aboutToHide.connect(menu.deleteLater)
         screen = QApplication.screenAt(pos) or self.screen()
         height = menu.sizeHint().height()
@@ -2567,14 +2368,10 @@ class MainWindow(QMainWindow):
         title = f"{APP_NAME} — {name}" if name else APP_NAME
         if self._expanded_caption:
             self.setAccessibleName(title)
-            if hasattr(self, "title_strip"):
-                self.title_strip.title.setText(title)
         else:
             self.setWindowTitle(title)
 
     def _sync_window_recents(self) -> None:
-        if not self._v2_layout:
-            return
         has_recents = bool(self._recent())
         if self.info is not None:
             sequence = self.info.sequence
@@ -2605,22 +2402,19 @@ class MainWindow(QMainWindow):
         items = [Path(p) for p in self.config.recent()]
         return [p for p in items if current is None or not same_path(p, current)][:self.RECENT_SHOWN]
 
-    def _recent_menu(self, root: QMenu | None = None, *, trigger=None) -> QMenu:
-        sub = self._new_menu(trigger=trigger, v2_dropdown=self._v2_layout, parent=root)
-        if self._v2_layout:
-            # The popup must own the hint. On Windows a hint owned by the
-            # main window can raise that window over a still-active menu.
-            sub._recent_tooltip = _V2ToolTip(sub)
+    def _recent_menu(self, *, trigger=None) -> QMenu:
+        sub = self._new_menu(trigger=trigger)
+        # The popup must own the hint. On Windows a hint owned by the
+        # main window can raise that window over a still-active menu.
+        sub._recent_tooltip = _V2ToolTip(sub)
 
         def show_folder(path: Path) -> None:
             sub.close()
-            if root is not None:
-                root.close()
             self._reveal_file(path)
 
         metrics = QFontMetrics(self.font())
         shortcut = display_key(MENU_SHORTCUTS["open_recent"][1])
-        columns = (190, min(245, max(120, self.width() - 370))) if self._v2_layout else None
+        columns = (190, min(245, max(120, self.width() - 370)))
         actions: dict[Path, QWidgetAction] = {}
 
         def remove(path: Path) -> None:
@@ -2628,14 +2422,11 @@ class MainWindow(QMainWindow):
             if action is None:
                 return
             self.config.remove_recent(str(path))
-            if self._v2_layout:
-                sub._recent_tooltip.dismiss()
+            sub._recent_tooltip.dismiss()
             sub._hover._set(None)
             items = self._recent()
             if not items:
                 sub.close()
-                if root is not None:
-                    root.close()
             sub.removeAction(action)
             action.deleteLater()
             if items:
@@ -2651,19 +2442,16 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, sub, lambda: remove(path))
 
         def add_row(path: Path, hint: str) -> None:
-            folder = metrics.elidedText(str(path.parent), Qt.TextElideMode.ElideMiddle,
-                                        columns[1] if columns else 260)
-            name = metrics.elidedText(path.name, Qt.TextElideMode.ElideMiddle, 190) \
-                if self._v2_layout else path.name
+            folder = metrics.elidedText(str(path.parent), Qt.TextElideMode.ElideMiddle, columns[1])
+            name = metrics.elidedText(path.name, Qt.TextElideMode.ElideMiddle, columns[0])
             action = QWidgetAction(sub)
             row = MenuRow(sub, name, hint,
                           callback=lambda: self.open_recent(path),
-                          sub=folder, root=root,
+                          sub=folder,
                           remove_callback=lambda: queue_remove(path),
                           recent_columns=columns, folder_callback=lambda: show_folder(path))
             action.setDefaultWidget(row)
-            if self._v2_layout:
-                row.setToolTip(str(path))
+            row.setToolTip(str(path))
             actions[path] = action
             sub.addAction(action)
 
@@ -2890,8 +2678,7 @@ class MainWindow(QMainWindow):
         self.subtitle = None
         self._edge_return = None
         self._crop_drag_preview = False
-        if self._v2_layout:
-            self._v2_open_tool = None
+        self._v2_open_tool = None
         self.trim_in, self.trim_out = 0.0, info.duration
         self._set_checked(self.trim_button, False)
         self.fps_out = None
@@ -2913,15 +2700,13 @@ class MainWindow(QMainWindow):
             self.fmt = start_format if start_format in FORMATS else "mp4"
             if self.fmt == "copy" and sequence is not None:
                 self.fmt = "mp4"                     # T36: frames have no "original" to copy
-            if self._v2_layout:
-                mode = self.config.start_scale()
-                width = self.config.custom_width() if mode == "W" else None
-                self.set_scale(SCALE_PRESETS.get(mode, 1.0), width=width)
+            mode = self.config.start_scale()
+            width = self.config.custom_width() if mode == "W" else None
+            self.set_scale(SCALE_PRESETS.get(mode, 1.0), width=width)
         self.timeline.set_duration(info.duration, info.frame_duration)   # also resets zoom
         self.timeline.set_frame_offset(self._frame_offset())             # T47
         self.timeline.set_frames_mode(self.config.flag("frames_mode"))
-        if self._v2_layout:
-            self._fit_current_time()
+        self._fit_current_time()
         self._last_dims = None
 
         name = sequence.display_name if sequence is not None else path.name
@@ -3036,16 +2821,15 @@ class MainWindow(QMainWindow):
             # Finish this tick, including pointer cleanup. mpv continues independently.
             self._mac_poll_suspended = True
             self.poll.stop()
-        if self._v2_layout:
-            if sys.platform == "darwin":
-                self._sync_mac_button_hover(polling=True)
-                if USE_IOSURFACE:
-                    self._sync_mac_timeline_hover()
-            else:
-                self._sync_v2_button_hover()
-            lights = self._window_title._caption_lights
-            if lights is not None:
-                lights.sync_hover()
+        if sys.platform == "darwin":
+            self._sync_mac_button_hover(polling=True)
+            if USE_IOSURFACE:
+                self._sync_mac_timeline_hover()
+        else:
+            self._sync_v2_button_hover()
+        lights = self._window_title._caption_lights
+        if lights is not None:
+            lights.sync_hover()
         if self.info is None:
             return
         position = self.video.time_pos
@@ -3239,8 +3023,7 @@ class MainWindow(QMainWindow):
             self._set_checked(self.trim_button, True)
             self.trim_in, self.trim_out = self._visible_range()
             self.timeline.set_trim_enabled(True)
-        if self._v2_layout:
-            self._place_v2_tools()
+        self._place_v2_tools()
 
     def set_in(self, value: float, step: bool = True) -> None:
         if not self._editable():
@@ -3749,7 +3532,7 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             self.video.set_crop(self.crop)
             return
-        if self._v2_layout and not self.crop_button.isChecked() and rect == self._full_frame():
+        if not self.crop_button.isChecked() and rect == self._full_frame():
             self.video.set_crop(self.crop)
             self._show_crop()
             return
@@ -3766,7 +3549,7 @@ class MainWindow(QMainWindow):
         """D: the fields follow the rect while it is dragged; history on release."""
         if self.info is None or self.worker is not None:
             return
-        if self._v2_layout and not self.crop_button.isChecked() and not self._crop_drag_preview:
+        if not self.crop_button.isChecked() and not self._crop_drag_preview:
             self._crop_drag_preview = True
             self._place_v2_tools()
         values = {"X": rect.x(), "Y": rect.y(), "W": rect.width(), "H": rect.height()}
@@ -4009,17 +3792,8 @@ class MainWindow(QMainWindow):
         self._set_fps(value)
 
     # ============================================================ format
-    def _format_label(self, fmt: str) -> str:
-        if fmt == "copy":
-            suffix = self.source.suffix.lower() if self.source else ".mkv"
-            return f"Original ({suffix})"
-        return f".{fmt}"
-
     def _show_format(self) -> None:
-        if self._v2_layout:
-            self._show_v2_format()
-        else:
-            self.format_button.setText(self._format_label(self.fmt))
+        self._show_v2_format()
         self._sync_settings_encoder()
 
     def _show_v2_format(self) -> None:
@@ -4044,14 +3818,13 @@ class MainWindow(QMainWindow):
 
     def _format_clicked(self) -> None:
         self._show_format()          # the click itself must not toggle
-        menu = self._new_menu(trigger=self.format_button if self._v2_layout else None,
-                              v2_dropdown=self._v2_layout)
-        menu.setProperty("exportChoices", self._v2_layout)
+        menu = self._new_menu(trigger=self.format_button)
+        menu.setProperty("exportChoices", True)
         idle = self.worker is None
         reencode = self._needs_reencode()
         for fmt in FORMATS:
             blocked = fmt == "copy" and reencode and not self._prores_original()
-            label = ("Original" if fmt == "copy" else fmt.upper()) if self._v2_layout else self._format_label(fmt)
+            label = "Original" if fmt == "copy" else fmt.upper()
             self._menu_choice(menu, label, fmt == self.fmt,
                               lambda f=fmt: self.set_format(f), idle and not blocked,
                               check_column=True)
@@ -4231,11 +4004,9 @@ class MainWindow(QMainWindow):
         menu.addAction(action)
 
     def _show_scale_menu(self) -> None:
-        """Rows: scale · resolution (dim) · ✓ · hotkey (dim). Fixed columns, so
-        nothing shifts for rows without ✓ or without a key."""
-        menu = self._new_menu(trigger=self.scale_button if self._v2_layout else None,
-                              v2_dropdown=self._v2_layout)
-        menu.setProperty("exportChoices", self._v2_layout)
+        """Keep the resolution and shortcut columns aligned across scale choices."""
+        menu = self._new_menu(trigger=self.scale_button)
+        menu.setProperty("exportChoices", True)
         keys = {value: display_key(self.config.hotkey(action_id))
                 for action_id, value in SCALE_HOTKEYS.items()
                 if self.config.hotkey(action_id)}
@@ -4244,13 +4015,9 @@ class MainWindow(QMainWindow):
         metrics = QFontMetrics(self.font())
         res_width = max((metrics.horizontalAdvance(t) for t in res_text.values()), default=0)
         key_width = max((metrics.horizontalAdvance(k) for k in keys.values()), default=0)
-        check_width = metrics.horizontalAdvance("✓")
-        if self._v2_layout:
-            res_width = max(res_width, metrics.horizontalAdvance("0000×0000") + 12)
+        res_width = max(res_width, metrics.horizontalAdvance("0000×0000") + 12)
         for value in SCALES:
             cells = [(res_text[value], res_width, theme.DIM, 0)]
-            if not self._v2_layout:
-                cells.append(("✓" if value == self.scale else "", check_width, "", 10))
             if key_width:
                 cells.append((keys.get(value, ""), key_width, theme.HOTKEY_DIM, 14))
             action = QWidgetAction(menu)
@@ -4258,26 +4025,23 @@ class MainWindow(QMainWindow):
                 menu, format_scale(value), checked=self._scale_width is None and value == self.scale, enabled=self.worker is None,
                 callback=lambda v=value: self.set_scale(v), cells=cells))
             menu.addAction(action)
-        if isinstance(menu, _DropDownMenu):
-            menu.export_target = self.export_button
-            self._add_custom_scale_row(menu, res_width, key_width)
+        menu.export_target = self.export_button
+        self._add_custom_scale_row(menu, res_width, key_width)
         menu.setMinimumWidth(self.scale_button.width())
         height = menu.sizeHint().height()
         self._exec_export_menu(menu, self.scale_button, height)
 
     def _exec_export_menu(self, menu: QMenu, trigger: QPushButton, height: int) -> None:
-        theme.set_flag(trigger, "popupOpen", self._v2_layout)
+        theme.set_flag(trigger, "popupOpen", True)
         try:
-            x = 0
-            if self._v2_layout:
-                option = QStyleOptionButton()
-                trigger.initStyleOption(option)
-                content = trigger.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, trigger)
-                action = menu.actions()[0]
-                row = action.defaultWidget()
-                action_rect = menu.actionGeometry(action)
-                row.layout().activate()
-                x = content.left() - action_rect.left() - row.choice_label.x()
+            option = QStyleOptionButton()
+            trigger.initStyleOption(option)
+            content = trigger.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, trigger)
+            action = menu.actions()[0]
+            row = action.defaultWidget()
+            action_rect = menu.actionGeometry(action)
+            row.layout().activate()
+            x = content.left() - action_rect.left() - row.choice_label.x()
             menu.exec(trigger.mapToGlobal(QPoint(x, -height - theme.HGAP)))
         finally:
             theme.set_flag(trigger, "popupOpen", False)
@@ -4287,8 +4051,7 @@ class MainWindow(QMainWindow):
         self.scale = value
         self._scale_width = width
         self.scale_button.setText("W" if width is not None else format_scale(value))
-        if self._v2_layout:
-            self._place_v2_tools()
+        self._place_v2_tools()
         self._reencode_changed("scale")
 
     # ============================================================ export
@@ -4335,7 +4098,7 @@ class MainWindow(QMainWindow):
         self._window_geometry = self.saveGeometry()
         self._fullscreen = True
         mac = self._mac_fullscreen_observer
-        if self._v2_layout and mac:
+        if mac:
             self._run_mac_fullscreen(mac.enter_steps(), entering=True, restore_maximized=True)
             return
         self._show_fullscreen_layout(self.showFullScreen)
@@ -4392,10 +4155,9 @@ class MainWindow(QMainWindow):
                     self._apply_pin()
                 if fs_trace.TRACE:
                     QTimer.singleShot(700, self, lambda: fs_trace.dump(started))
-                if self._v2_layout:
-                    if not entering:
-                        self._window_title._align_native_caption()
-                    QTimer.singleShot(0, self, self._restore_mac_control_tracking)
+                if not entering:
+                    self._window_title._align_native_caption()
+                QTimer.singleShot(0, self, self._restore_mac_control_tracking)
             else:
                 if fs_trace.STAGED:
                     QTimer.singleShot(100, self, advance)
@@ -4576,7 +4338,7 @@ class MainWindow(QMainWindow):
                 or (win_frame.ENABLED and event.nativeVirtualKey() == 0x45))
 
     def _window_drag_event(self, obj: QWidget, event) -> bool:
-        """Move by RMB, the title strip, or a primary drag on the Mac canvas."""
+        """Move by RMB, the title bar, or a primary drag on the Mac canvas."""
         kind = event.type()
         left, right = Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
         button = self._window_drag_button
@@ -4588,10 +4350,10 @@ class MainWindow(QMainWindow):
             pressed = event.button()
             pos = event.globalPosition().toPoint()
             if pressed == left:
-                strip = self._title_reveal.widget
+                title = self._window_title
                 title_drag = ((self._fullscreen or self._mac_v2_overlay_title())
-                              and (obj is strip or strip.isAncestorOf(obj))
-                              and not strip.over_button(strip.mapFromGlobal(pos)))
+                              and (obj is title or title.isAncestorOf(obj))
+                              and not title.over_button(title.mapFromGlobal(pos)))
                 canvas_drag = (sys.platform == "darwin" and not self._fullscreen
                                and obj is self.video and self.video.can_drag_window(event))
                 if not (title_drag or canvas_drag):
@@ -4750,7 +4512,7 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if (event.type() == QEvent.Type.ActivationChange and getattr(self, "_ui_ready", False)
-                and self._v2_layout and self._window_title._caption_lights is not None):
+                and self._window_title._caption_lights is not None):
             self._window_title._caption_lights.refresh()
         if not getattr(self, "_ui_ready", False):
             return
@@ -4767,7 +4529,6 @@ class MainWindow(QMainWindow):
             self.poll.start()
         if self._mac_fullscreen_observer and self._mac_fullscreen_observer.active:
             return
-        self.title_strip.sync()
         if self._windows_caption and self._window_title.isVisible():
             self._window_title._place_controls()
         self._apply_pin()          # T45: fullscreen in/out must not drop it
@@ -4782,14 +4543,6 @@ class MainWindow(QMainWindow):
             self._apply_layout()
 
     # ================================================== UI modes (T27)
-    MIN_HEIGHT = {"normal": 420, "minimal": 300, "hidden": 180}
-    MIN_V2_WIDTH = 600
-
-    def toggle_minimize_ui(self) -> None:
-        """Ctrl+Shift+\\: hide the bottom row (title and timeline stay)."""
-        if not self._v2_layout:
-            self.set_ui_mode("normal" if self._ui_mode == "minimal" else "minimal")
-
     def toggle_hide_ui(self) -> None:
         """Ctrl+\\: only the video; the timeline row and the title show on hover."""
         self.set_ui_mode("normal" if self._ui_mode == "hidden" else "hidden")
@@ -4799,8 +4552,7 @@ class MainWindow(QMainWindow):
             return
         windowed_layer = USE_IOSURFACE and self.isVisible() and not self._fullscreen
         restore_focus = windowed_layer and self.isActiveWindow()
-        keep_video = (self._v2_layout and self.isVisible() and not self._fullscreen
-                      and not self.isMaximized())
+        keep_video = self.isVisible() and not self._fullscreen and not self.isMaximized()
         self._ui_mode = mode
         self.config.set_ui_mode(mode)
         if self._clip_hide_ui and self.isVisible() and not self._fullscreen:
@@ -4849,90 +4601,45 @@ class MainWindow(QMainWindow):
         self._place_overlay()
 
     def _apply_layout(self, *, skip_fit=False) -> None:
-        """Window: panels under the video. Fullscreen and Hide UI: video fills the
-        window, panels float over its bottom."""
+        """Dock the bars in Normal and reveal them on hover in Hide UI and fullscreen."""
         mode = self._ui_mode
         overlay = self._fullscreen or mode == "hidden"
         if USE_IOSURFACE and self._mac_fullscreen_observer and not self._fullscreen:
             self._mac_fullscreen_observer.set_windowed_chrome_hidden(mode == "hidden")
-        clipped = self._clip_hide_ui and mode == "hidden" and not self._fullscreen
-        reserved_bottom = 0
-        v2_overlay_title = self._mac_v2_overlay_title()
-        title = self._window_title if self._windows_caption and overlay else self.title_strip
-        if sys.platform != "darwin" and title is not self._title_reveal.widget:
-            self._title_reveal.set_shown(False, animate=False)
-            self._title_reveal.widget = title
-        if self._v2_layout:
-            if self._clip_hide_ui:
-                self._window_title_slot.setVisible(not self._fullscreen)
-                if not self._fullscreen:
-                    # Keep the same layout slots in both windowed modes. The
-                    # transport itself is placed outside or over the canvas.
-                    reserved_bottom = self.transport_bar.sizeHint().expandedTo(
-                        self.transport_bar.minimumSize()).height()
-            if self._expanded_caption:
-                # The windowed toolbar itself covers the caption area, with
-                # space left for the system buttons. Overlay modes keep Qt's inset.
-                respects_safe_area = (self._fullscreen and not USE_IOSURFACE
-                                      if sys.platform == "darwin" else overlay)
-                self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, respects_safe_area)
-            if not (v2_overlay_title and self._title_reveal.widget is self._window_title):
-                self._window_title.setVisible(not overlay or (self._windows_caption and self._title_reveal.shown))
-        else:
-            self.bottom_bar.setVisible(mode == "normal")
-        edge = theme.GAP2 if self._fullscreen else theme.GAP
-        if overlay:
-            if v2_overlay_title or (self._v2_layout and (self._fullscreen or self._windows_caption)):
-                self._panels_layout.setContentsMargins(0, 0, 0, 0)
-            else:
-                self._panels_layout.setContentsMargins(edge, theme.GAP, edge, edge)
+        if self._expanded_caption:
+            self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea,
+                              self._fullscreen and not USE_IOSURFACE)
+        if self._clip_hide_ui:
+            # Windows clips the native window to the canvas in Hide UI. Keep both
+            # slots occupied until fullscreen so the canvas never moves.
+            self._window_title_slot.setVisible(not self._fullscreen)
+            reserved = self.transport_bar.sizeHint().expandedTo(self.transport_bar.minimumSize())
+            self._transport_slot.changeSize(0, 0 if self._fullscreen else reserved.height())
+
         if overlay != self._overlay:
             self._overlay = overlay
-            if overlay:
-                self._root.setContentsMargins(0, 0, 0, 0)
-                if not self._clip_hide_ui:
-                    self._video_gap.changeSize(0, 0)
-                    self._root.removeWidget(self.panels)
-                theme.set_flag(self.panels, "overlay", True)
-                self._panels_reveal.set_shown(False, animate=False)
-            else:
-                self._panels_reveal.set_shown(True, animate=False)
-                if not self._v2_layout:
-                    self._root.setContentsMargins(theme.GAP, 0, theme.GAP, theme.GAP2)
-                    self._video_gap.changeSize(0, theme.GAP)
-                self._panels_layout.setContentsMargins(0, 0, 0, 0)
-                theme.set_flag(self.panels, "overlay", False)
-                if not self._clip_hide_ui:
-                    self._root.addWidget(self.panels)
-                self._show_cursor()
-        if self._clip_hide_ui:
-            self._video_gap.changeSize(0, reserved_bottom)
-        if not self._fullscreen:
-            if self._v2_layout:
-                self._sync_v2_minimum_size()
-            else:
-                self.setMinimumHeight(self.MIN_HEIGHT[mode])
-        # macOS keeps its native caption in a window and reveals it in the fullscreen Space.
-        title_overlay = (sys.platform != "darwin" and overlay) or v2_overlay_title
-        if sys.platform == "darwin" and self._v2_layout:
-            title = self._window_title if v2_overlay_title else self.title_strip
-            if self._title_reveal.widget is not title:
-                self._title_reveal.set_shown(False, animate=False)
-                self._title_reveal.widget = title
-                if v2_overlay_title:
+            # Each bar has one permanent reveal target. Stop any pending fades
+            # before returning the same widgets to the normal layout.
+            for reveal in (self._title_reveal, self._panels_reveal):
+                reveal.active = overlay
+                reveal.set_shown(not overlay, animate=False)
+            theme.set_flag(self.panels, "overlay", overlay)
+            if not self._clip_hide_ui:
+                if overlay:
                     self._root.removeWidget(self._window_title)
-                    self._window_title.hide()
+                    self._root.removeWidget(self.panels)
                 else:
                     self._root.insertWidget(0, self._window_title)
-                    self._window_title.setVisible(not overlay)
+                    self._root.addWidget(self.panels)
                 self._window_title._place_controls()
-        if not title_overlay:
-            self._title_reveal.set_shown(False, animate=False)
-        self._title_reveal.active = title_overlay
-        self._panels_reveal.active = overlay
-        frame_hidden = mode == "hidden" and not self._fullscreen
-        if win_frame.ENABLED:
-            needs_resize_input = frame_hidden or (self._windows_caption and not self._fullscreen)
+            if not overlay:
+                self._show_cursor()
+        if not self._fullscreen:
+            self._sync_v2_minimum_size()
+
+        self._frame_hidden = mode == "hidden" and not self._fullscreen
+        if self._windows_caption:
+            needs_resize_input = not self._fullscreen
             app = QApplication.instance()
             if needs_resize_input and self._resize_input is None:
                 self._resize_input = win_frame.ResizeInput(self)
@@ -4940,28 +4647,21 @@ class MainWindow(QMainWindow):
             elif not needs_resize_input and self._resize_input is not None:
                 app.removeNativeEventFilter(self._resize_input)
                 self._resize_input = None
-        if frame_hidden != self._frame_hidden:
-            self._frame_hidden = frame_hidden
-            if not self._windows_caption:
-                win_frame.refresh(self, frame_hidden, clean=self._v2_layout,
-                                  recalculate=not self._clip_hide_ui)
-        if self._windows_caption and not self._fullscreen:
-            win_frame.refresh(self, frame_hidden, clean=True,
-                              caption_height=0 if frame_hidden else self._window_title.height())
-            if not frame_hidden:
-                self._window_title._place_controls()
+            if not self._fullscreen:
+                win_frame.refresh(self, self._frame_hidden,
+                                  caption_height=0 if self._frame_hidden else self._window_title.height())
+                if not self._frame_hidden:
+                    self._window_title._place_controls()
         self._root.invalidate()
         self._central.updateGeometry()
         if self._mac_fullscreen_observer is not None or self._clip_hide_ui:
             self._root.activate()
         self._place_overlay()
-        # leaving a compact mode in a narrow window: grow to what fits (nothing is clipped)
         if not skip_fit:
             QTimer.singleShot(0, self._fit_minimum)
 
     def _mac_v2_overlay_title(self) -> bool:
-        return (sys.platform == "darwin" and self._v2_layout
-                and (self._fullscreen or self._ui_mode == "hidden"))
+        return sys.platform == "darwin" and (self._fullscreen or self._ui_mode == "hidden")
 
     def _fit_minimum(self) -> None:
         if self._fullscreen or self.isMaximized() or (
@@ -4980,21 +4680,15 @@ class MainWindow(QMainWindow):
             height = self.panels.sizeHint().height()
             self.panels.setGeometry(area.x(), area.bottom() + 1 - height, area.width(), height)
             self.panels.raise_()
-        if self._v2_layout:
-            self._place_v2_tools()
-        if self._windows_caption:
+        self._place_v2_tools()
+        if self._windows_caption or self._overlay:
             title = self._window_title
-            title.setGeometry(QRect(area.topLeft(), QSize(area.width(), title.height())))
+            geometry = QRect(area.topLeft(), QSize(area.width(), title.height()))
+            if title.geometry() != geometry:
+                title.setGeometry(geometry)
+            elif not self._windows_caption:
+                title._place_controls()
             title.raise_()
-        self.title_strip.setGeometry(area.x(), area.y(), area.width(), self.title_strip.HEIGHT)
-        self.title_strip.raise_()
-        if self._mac_v2_overlay_title():
-            geometry = QRect(area.x(), area.y(), area.width(), self._window_title.height())
-            if self._window_title.geometry() == geometry:
-                self._window_title._place_controls()
-            else:
-                self._window_title.setGeometry(geometry)
-            self._window_title.raise_()
         if self.toast.isVisible():
             self.toast.reposition()
         self.toast.raise_above_video()
@@ -5024,7 +4718,7 @@ class MainWindow(QMainWindow):
             # Qt applies its native decoration defaults when showing the HWND
             # or bringing it back from fullscreen.
             # Restore Hide UI's frame before the first DWM composition is visible.
-            win_frame.refresh(self, True, clean=True, recalculate=False)
+            win_frame.refresh(self, True, recalculate=False)
             self._canvas_region = None
             self._sync_canvas_region(redraw=redraw)
 
@@ -5034,7 +4728,7 @@ class MainWindow(QMainWindow):
             # Reserve the control panel's full height even when it is hidden.
             panel_top = self._central.height() - self.panels.sizeHint().height()
             area.setBottom(min(area.bottom(), panel_top - 1))
-        if self._v2_layout and self._v2_tools_top is not None:
+        if self._v2_tools_top is not None:
             area.setBottom(min(area.bottom(), self._v2_tools_top - 1))
         return area
 
@@ -5072,7 +4766,7 @@ class MainWindow(QMainWindow):
         self._v2_hover_button = button
 
     def _in_bottom_panel(self, widget: QWidget) -> bool:
-        panels = (self.panels, *self._v2_pills) if self._v2_layout else (self.panels,)
+        panels = (self.panels, *self._v2_pills)
         return any(panel is widget or panel.isAncestorOf(widget) for panel in panels)
 
     def _update_overlay(self) -> None:
@@ -5108,7 +4802,7 @@ class MainWindow(QMainWindow):
                     # Leave the native bottom resize grip clear on approach.
                     zone.setBottom(min(zone.bottom(), self._overlay_area().bottom() - self.RESIZE_BAND))
                 want = zone.contains(pos) or editing or (popup and reveal.shown)
-                if self._v2_layout and self._fullscreen and reveal is self._panels_reveal and reveal.shown:
+                if self._fullscreen and reveal is self._panels_reveal and reveal.shown:
                     over_tools = self._v2_tools_top is not None and pos.y() >= self._v2_tools_top and (
                         self.panels.geometry().left() <= pos.x() <= self.panels.geometry().right())
                     editing_tools = isinstance(focus, _FieldEdit) and self._in_bottom_panel(focus)
@@ -5200,26 +4894,22 @@ class MainWindow(QMainWindow):
                     return True, 0
                 if kind == win_frame.WM_NCACTIVATE and not self.isMinimized():
                     return True, win_frame.activate_without_frame_paint(hwnd, wparam)
-            if self._frame_hidden:
-                if (not self._clip_hide_ui and kind == win_frame.WM_NCCALCSIZE
-                        and win_frame.calc_size(hwnd, wparam, lparam)):
-                    return True, 0
-                if kind == win_frame.WM_NCHITTEST:
-                    point = win_frame.hit_test_point(self, hwnd, lparam)
-                    hit = self._hit_test(QPoint(*point))
-                    if hit:
-                        return True, hit
+            if self._frame_hidden and kind == win_frame.WM_NCHITTEST:
+                point = win_frame.hit_test_point(self, hwnd, lparam)
+                hit = self._hit_test(QPoint(*point))
+                if hit:
+                    return True, hit
         return super().nativeEvent(event_type, message)
 
     def _hit_test(self, pos: QPoint) -> int:
-        """Edges resize, the shown title strip (outside its buttons) is the caption."""
+        """Edges resize. The visible title bar acts as the caption outside its buttons."""
         hit = self._resize_hit_test(pos)
         if hit:
             return hit
-        strip = self._title_reveal.widget
-        if self._title_reveal.shown and strip.isVisible():
-            local = strip.mapFrom(self, pos)
-            if strip.rect().contains(local) and not strip.over_button(local):
+        title = self._window_title
+        if self._title_reveal.shown and title.isVisible():
+            local = title.mapFrom(self, pos)
+            if title.rect().contains(local) and not title.over_button(local):
                 return win_frame.HTCAPTION
         return 0
 
@@ -5543,14 +5233,14 @@ class MainWindow(QMainWindow):
 
             self._mac_fullscreen_observer = FullscreenObserver(
                 self.effectiveWinId, self._mac_will_change_fullscreen,
-                self.toggle_fullscreen if self._v2_layout else None,
+                self.toggle_fullscreen,
                 borderless=USE_IOSURFACE)
             QApplication.instance().applicationStateChanged.connect(self._sync_mac_popovers)
             if USE_IOSURFACE:
                 self.video.install_scroll_monitor(self._mac_scroll_wheel)
                 self.video.install_proportional_resize(
                     self.effectiveWinId(), self._mac_proportional_size, self._end_proportional_resize,
-                    self._window_title.align_caption_after_native_resize if self._v2_layout else None)
+                    self._window_title.align_caption_after_native_resize)
             if USE_IOSURFACE and self._ui_mode == "hidden":
                 with self.video.canvas_transition():
                     self._apply_layout()
@@ -5651,7 +5341,7 @@ class MainWindow(QMainWindow):
 
     def _config_changed(self) -> None:
         self.export_button.set_idle_text(self._export_title())
-        if self._v2_layout and self.info is None:
+        if self.info is None:
             start_format = self.config.start_format()
             self.fmt = start_format if start_format in FORMATS else "mp4"
             self._show_format()
@@ -5813,11 +5503,10 @@ class MainWindow(QMainWindow):
 
     def _remember_export(self, job: ExportJob) -> None:
         self.config.set("last_format", job.kind)      # T25: Last Used
-        if self._v2_layout:
-            if job.requested_width is not None:
-                self.config.set("custom_width", str(job.requested_width))
-            mode = "W" if job.output_size is not None else f"{job.scale:.2f}"
-            self.config.set("last_scale", mode)
+        if job.requested_width is not None:
+            self.config.set("custom_width", str(job.requested_width))
+        mode = "W" if job.output_size is not None else f"{job.scale:.2f}"
+        self.config.set("last_scale", mode)
 
     # --------------------------------------------------------- PNG (T19b)
     def _export_png(self, ask: bool) -> None:
@@ -5981,7 +5670,7 @@ class MainWindow(QMainWindow):
         T56: Settings can stay open while the format changes, so this follows every format change."""
         if self._settings_popover is not None:
             kind = self._kind()
-            if kind == "mp4" or (not self._v2_layout and self.info is None):
+            if kind == "mp4":
                 mode = "mp4"
             elif kind == "gif":
                 mode = "gif"
@@ -6122,20 +5811,19 @@ class MainWindow(QMainWindow):
         self.play_button.setEnabled(loaded)
         self.loop_button.setEnabled(loaded)        # like ▶ — inactive until a file is open
         self.export_button.setEnabled(loaded)
-        if self._v2_layout:
-            self._export_settings.setEnabled(loaded)
-            if not loaded:
-                self._export_settings.setChecked(False)
-            self.video.crop_editable = loaded and idle
-            self.timeline.trim_editable = loaded and idle
-            for tool in self._v2_tools:
-                tool.clear.setEnabled(idle)
-            for bar in (self._window_title, self.title_strip, self.transport_bar):
-                theme.set_flag(bar, "emptyCanvas", not loaded)
-            self._empty_open_button.setVisible(not loaded)
-            self._place_empty_open_button()
-            self._sync_window_recents()
-            self._place_v2_tools()
+        self._export_settings.setEnabled(loaded)
+        if not loaded:
+            self._export_settings.setChecked(False)
+        self.video.crop_editable = loaded and idle
+        self.timeline.trim_editable = loaded and idle
+        for tool in self._v2_tools:
+            tool.clear.setEnabled(idle)
+        for bar in (self._window_title, self.transport_bar):
+            theme.set_flag(bar, "emptyCanvas", not loaded)
+        self._empty_open_button.setVisible(not loaded)
+        self._place_empty_open_button()
+        self._sync_window_recents()
+        self._place_v2_tools()
 
     def _error(self, title: str, text: str) -> None:
         if self._early_audio_token is not None:

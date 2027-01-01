@@ -767,9 +767,8 @@ class D3D11Surface(QWidget):
             width, height = avail.width(), avail.height()
         else:
             width, height = probe.width(), probe.height()
-        # Windows V2 chrome is 32 px title bar + 37 px transport bar in both Normal and Hide UI.
-        chrome_h = 69 if getattr(owner, "_v2_layout", True) else 96
-        height = max(1, height - chrome_h)
+        # Keep the startup estimate for Normal and Hide UI (divider excluded).
+        height = max(1, height - 69)
         return f"{max(1, round(width * dpr))}x{max(1, round(height * dpr))}"
 
     def _physical_size(self):
